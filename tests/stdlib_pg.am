@@ -189,6 +189,92 @@ public class Program {
             Console.WriteLine("[FAIL] commit lost insert: " + String_FromInt(frankRows.Count()))
         }
 
+        // ── v0.4: typed result sets ──────────────────────────
+        PostgreSQL.Exec(db, "DROP TABLE IF EXISTS amctest_typed")
+        PostgreSQL.Exec(db,
+            "CREATE TABLE amctest_typed (id BIGINT, name TEXT, score DOUBLE PRECISION, active BOOLEAN)")
+        PostgreSQL.Exec(db,
+            "INSERT INTO amctest_typed VALUES (9007199254740993, 'Zoé', 2.5, true), (2, '', NULL, false), (3, NULL, -0.125, NULL)")
+
+        let noParams: List<string> = new List<string>()
+        let t = PostgreSQL.Query(db,
+            "SELECT id, name, score, active FROM amctest_typed ORDER BY id DESC", noParams)
+        if (PostgreSQL.RowCount(t) == 3 && PostgreSQL.ColumnCount(t) == 4) {
+            Console.WriteLine("[PASS] query shape")
+        } else {
+            Console.WriteLine("[FAIL] query shape: " + PostgreSQL.RowsError(t))
+        }
+        if (PostgreSQL.ColumnName(t, 2) == "score" && PostgreSQL.ColumnIndex(t, "active") == 3
+                && PostgreSQL.ColumnIndex(t, "nope") == -1) {
+            Console.WriteLine("[PASS] column names")
+        } else {
+            Console.WriteLine("[FAIL] column names")
+        }
+        // Row 0 = id 9007199254740993 (> 2^53: must not go through a double)
+        if (PostgreSQL.GetInt(t, 0, 0) == 9007199254740993) {
+            Console.WriteLine("[PASS] getint 64-bit")
+        } else {
+            Console.WriteLine("[FAIL] getint 64-bit: " + String_FromInt(PostgreSQL.GetInt(t, 0, 0)))
+        }
+        if (PostgreSQL.GetString(t, 0, 1) == "Zoé") {
+            Console.WriteLine("[PASS] getstring utf-8")
+        } else {
+            Console.WriteLine("[FAIL] getstring utf-8: " + PostgreSQL.GetString(t, 0, 1))
+        }
+        let sc: float = PostgreSQL.GetFloat(t, 0, 2)
+        let neg: float = PostgreSQL.GetFloat(t, 1, 2)
+        if (sc == 2.5 && neg == -0.125) {
+            Console.WriteLine("[PASS] getfloat")
+        } else {
+            Console.WriteLine("[FAIL] getfloat")
+        }
+        if (PostgreSQL.GetBool(t, 0, 3) && !PostgreSQL.GetBool(t, 2, 3) && PostgreSQL.IsNull(t, 1, 3)) {
+            Console.WriteLine("[PASS] getbool")
+        } else {
+            Console.WriteLine("[FAIL] getbool")
+        }
+        // Rows sorted by id DESC: row 0 = 9007…, row 1 = 3, row 2 = 2.
+        // id 3: name NULL; id 2: name '' and score NULL.
+        if (PostgreSQL.IsNull(t, 1, 1) && !PostgreSQL.IsNull(t, 2, 1)
+                && PostgreSQL.GetString(t, 2, 1) == "" && PostgreSQL.IsNull(t, 2, 2)
+                && !PostgreSQL.IsNull(t, 0, 0)) {
+            Console.WriteLine("[PASS] isnull vs empty string")
+        } else {
+            Console.WriteLine("[FAIL] isnull vs empty string")
+        }
+        if (PostgreSQL.GetInt(t, 0, 1) == 0 && String_Length(PostgreSQL.RowsError(t)) > 0) {
+            Console.WriteLine("[PASS] getint on text sets RowsError")
+        } else {
+            Console.WriteLine("[FAIL] getint on text sets RowsError")
+        }
+        let oob: string = PostgreSQL.GetString(t, 99, 0)
+        if (oob == "" && !PostgreSQL.IsNull(t, 99, 0)) {
+            Console.WriteLine("[PASS] out of range is safe")
+        } else {
+            Console.WriteLine("[FAIL] out of range is safe")
+        }
+
+        let qp: List<string> = new List<string>()
+        qp.Add("x'); DROP TABLE amctest_typed; --")
+        let inj = PostgreSQL.Query(db,
+            "INSERT INTO amctest_typed (id, name) VALUES (4, $1) RETURNING id, name", qp)
+        let still = PostgreSQL.QueryAll(db, "SELECT count(*) FROM amctest_typed")
+        if (PostgreSQL.GetInt(inj, 0, 0) == 4 && PostgreSQL.GetString(inj, 0, 1) == "x'); DROP TABLE amctest_typed; --"
+                && still.Count() == 1) {
+            Console.WriteLine("[PASS] query returning + injection foiled")
+        } else {
+            Console.WriteLine("[FAIL] query returning + injection foiled: " + PostgreSQL.LastError(db))
+        }
+
+        let bad = PostgreSQL.Query(db, "SELECT * FROM amctest_missing", noParams)
+        if (PostgreSQL.RowCount(bad) == 0 && String_Length(PostgreSQL.RowsError(bad)) > 0
+                && String_Length(PostgreSQL.LastError(db)) > 0) {
+            Console.WriteLine("[PASS] query error reported")
+        } else {
+            Console.WriteLine("[FAIL] query error reported")
+        }
+        PostgreSQL.Exec(db, "DROP TABLE amctest_typed")
+
         // ── Cleanup + close ──────────────────────────────────
         PostgreSQL.Exec(db, "DROP TABLE amctest_notes")
         PostgreSQL.Close(db)

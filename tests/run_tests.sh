@@ -184,6 +184,19 @@ run_test "rollback drops insert"     "[PASS] rollback drops insert"
 run_test "commit"                    "[PASS] commit"
 run_test "commit persists insert"    "[PASS] commit persists insert"
 
+# ── v0.4: typed result sets ──
+run_test "query shape"                     "[PASS] query shape"
+run_test "column names"                    "[PASS] column names"
+run_test "getint 64-bit"                   "[PASS] getint 64-bit"
+run_test "getstring utf-8"                 "[PASS] getstring utf-8"
+run_test "getfloat"                        "[PASS] getfloat"
+run_test "getbool"                         "[PASS] getbool"
+run_test "isnull vs empty string"          "[PASS] isnull vs empty string"
+run_test "getint on text sets RowsError"   "[PASS] getint on text sets RowsError"
+run_test "out of range is safe"            "[PASS] out of range is safe"
+run_test "query returning + injection"     "[PASS] query returning + injection foiled"
+run_test "query error reported"            "[PASS] query error reported"
+
 run_test "Close drops connection" "[PASS] Close drops connection"
 
 echo ""

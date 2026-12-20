@@ -15,6 +15,12 @@
  *   Changes()                                      rows affected by last Exec
  *   ServerVersion()                                postgres major.minor as string
  *
+ * Surface (v0.3): ExecBind / QueryBindAll ($1, $2 placeholders),
+ *   Begin / Commit / Rollback.
+ * Surface (v0.4): Query(sql, params) -> PgRows with RowCount,
+ *   ColumnCount, ColumnName, ColumnIndex, IsNull, GetString, GetInt,
+ *   GetFloat, GetBool, RowsError.
+ *
  * Connection string follows libpq's keyword=value syntax (also
  * accepts a postgresql:// URI):
  *
@@ -35,11 +41,9 @@
  * GC finalizer registered so a leaked handle still releases the
  * connection eventually.
  *
- * Out of scope (v2):
- *   - PQexecParams parameter binding ($1, $2)
+ * Out of scope (later):
  *   - PQprepare / PQexecPrepared statement reuse
- *   - Typed column accessors (the current API stringifies every
- *     cell via PQgetvalue, which is libpq's text format)
+ *   - Binary-format results (bytea, timestamps as native types)
  *   - COPY-protocol bulk insert
  *   - Async query (PQsendQuery + PQisBusy + PQconsumeInput)
  *   - LISTEN / NOTIFY pub-sub
@@ -69,6 +73,7 @@
 #  include <postgresql/libpq-fe.h>
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,7 +221,7 @@ static inline code_bool Amalgame_Database_PostgreSQL_Exec(
 /* SELECT and return every row as a List<List<string>>. Each inner
  * list holds the row's columns stringified (libpq's text mode).
  * NULL cells materialise as the empty string — callers that need
- * to distinguish NULL from "" should use PQexecParams in v2.
+ * to distinguish NULL from "" should use Query() + IsNull() (v0.4).
  *
  * On error the outer list is empty and LastError is set. */
 static inline AmalgameList* Amalgame_Database_PostgreSQL_QueryAll(
@@ -414,6 +419,205 @@ static inline code_string Amalgame_Database_PostgreSQL_ServerVersion(AmalgamePos
     char* p = (char*) code_alloc(n + 1);
     memcpy(p, buf, n + 1);
     return p;
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * v0.4 surface — typed result sets.
+ *
+ *   let rows = PostgreSQL.Query(db, "SELECT id, name, score, active FROM t WHERE id > $1", params)
+ *   for i in 0..PostgreSQL.RowCount(rows) {
+ *       let id: int     = PostgreSQL.GetInt(rows, i, 0)
+ *       let name        = PostgreSQL.GetString(rows, i, 1)
+ *       let missing     = PostgreSQL.IsNull(rows, i, 2)
+ *   }
+ *
+ * Query() copies the whole PGresult into a GC-owned PgRows and clears
+ * it straight away, like QueryAll. Unlike QueryAll it keeps SQL NULL
+ * apart from '' (IsNull), keeps column names (ColumnName /
+ * ColumnIndex), and parses cells into int / float / bool on demand.
+ * `params` may be an empty list (no placeholders) — same $1/$2
+ * convention as ExecBind. Statements with RETURNING work too.
+ *
+ * Accessors never crash on bad input: an out-of-range row/column, a
+ * NULL cell or a cell that does not parse gives the zero value (0,
+ * 0.0, false, "") and sets the PgRows' LastError, readable with
+ * RowsError(rows). IsNull() tells NULL apart from a real 0 / ''.
+ * On a failed query RowCount is 0 and the error is in both
+ * LastError(db) and RowsError(rows).
+ * ──────────────────────────────────────────────────────────────── */
+
+typedef struct AmalgamePgRows {
+    int    nrows;
+    int    ncols;
+    char** values;     /* nrows * ncols, row-major; NULL = SQL NULL */
+    char** names;      /* ncols column names */
+    char*  last_error; /* error of the query or of the last accessor */
+} AmalgamePgRows;
+
+static inline AmalgamePgRows* _ampg_rows_alloc(void) {
+    AmalgamePgRows* rs = (AmalgamePgRows*) GC_MALLOC(sizeof(AmalgamePgRows));
+    rs->nrows = 0;
+    rs->ncols = 0;
+    rs->values = NULL;
+    rs->names = NULL;
+    rs->last_error = _ampg_err_dup("");
+    return rs;
+}
+
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
+        AmalgamePostgreSQL* db, code_string sql, AmalgameList* params)
+{
+    AmalgamePgRows* rs = _ampg_rows_alloc();
+    if (!db || !db->conn) {
+        if (db) db->last_error = _ampg_err_dup("connection not open");
+        rs->last_error = _ampg_err_dup("connection not open");
+        return rs;
+    }
+    if (!sql) {
+        db->last_error = _ampg_err_dup("null sql");
+        rs->last_error = db->last_error;
+        return rs;
+    }
+    int n = params ? (int) AmalgameList_size(params) : 0;
+    const char* stack[16];
+    const char** values = _ampg_build_param_values(params, n, stack, 16);
+    PGresult* r = PQexecParams(db->conn, sql, n, NULL, values, NULL, NULL, 0);
+    if (values != stack) free((void*) values);
+    if (!r) {
+        db->last_error = _ampg_err_from_conn(db->conn);
+        rs->last_error = db->last_error;
+        return rs;
+    }
+    ExecStatusType st = PQresultStatus(r);
+    if (st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        rs->last_error = db->last_error;
+        PQclear(r);
+        return rs;
+    }
+    int nrows = PQntuples(r);
+    int ncols = PQnfields(r);
+    rs->nrows = nrows;
+    rs->ncols = ncols;
+    rs->names = (char**) GC_MALLOC((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+    for (int j = 0; j < ncols; j++) {
+        rs->names[j] = _ampg_err_dup(PQfname(r, j));
+    }
+    size_t cells = (size_t) nrows * (size_t) ncols;
+    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
+    for (int i = 0; i < nrows; i++) {
+        for (int j = 0; j < ncols; j++) {
+            char* cell = NULL;
+            if (!PQgetisnull(r, i, j)) {
+                int len = PQgetlength(r, i, j);
+                cell = (char*) code_alloc((size_t) len + 1);
+                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
+                cell[len] = '\0';
+            }
+            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
+        }
+    }
+    const char* tuples = PQcmdTuples(r);
+    db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
+                     : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
+    PQclear(r);
+    db->last_error = _ampg_err_dup("");
+    return rs;
+}
+
+static inline i64 Amalgame_Database_PostgreSQL_RowCount(AmalgamePgRows* rs) {
+    return rs ? (i64) rs->nrows : 0;
+}
+
+static inline i64 Amalgame_Database_PostgreSQL_ColumnCount(AmalgamePgRows* rs) {
+    return rs ? (i64) rs->ncols : 0;
+}
+
+static inline code_string Amalgame_Database_PostgreSQL_RowsError(AmalgamePgRows* rs) {
+    if (!rs || !rs->last_error) return (code_string) "";
+    return rs->last_error;
+}
+
+static inline code_string Amalgame_Database_PostgreSQL_ColumnName(AmalgamePgRows* rs, i64 col) {
+    if (!rs || col < 0 || col >= rs->ncols) {
+        if (rs) rs->last_error = _ampg_err_dup("column index out of range");
+        return (code_string) "";
+    }
+    return rs->names[col];
+}
+
+/* Index of the column called `name`, or -1 when there is none. */
+static inline i64 Amalgame_Database_PostgreSQL_ColumnIndex(AmalgamePgRows* rs, code_string name) {
+    if (!rs || !name) return -1;
+    for (int j = 0; j < rs->ncols; j++) {
+        if (strcmp(rs->names[j], name) == 0) return (i64) j;
+    }
+    rs->last_error = _ampg_err_dup("no such column");
+    return -1;
+}
+
+/* Pointer to the cell, or NULL for SQL NULL / out of range (the
+ * latter also sets last_error). `*inRange` tells the two apart. */
+static inline const char* _ampg_cell(AmalgamePgRows* rs, i64 row, i64 col, int* inRange) {
+    *inRange = 0;
+    if (!rs || row < 0 || row >= rs->nrows || col < 0 || col >= rs->ncols) {
+        if (rs) rs->last_error = _ampg_err_dup("row or column index out of range");
+        return NULL;
+    }
+    *inRange = 1;
+    return rs->values[(size_t) row * (size_t) rs->ncols + (size_t) col];
+}
+
+static inline code_bool Amalgame_Database_PostgreSQL_IsNull(AmalgamePgRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = _ampg_cell(rs, row, col, &ok);
+    return (ok && v == NULL) ? 1 : 0;
+}
+
+/* Text of the cell; "" for NULL (check IsNull to tell them apart). */
+static inline code_string Amalgame_Database_PostgreSQL_GetString(AmalgamePgRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = _ampg_cell(rs, row, col, &ok);
+    return v ? (code_string) v : (code_string) "";
+}
+
+static inline i64 Amalgame_Database_PostgreSQL_GetInt(AmalgamePgRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = _ampg_cell(rs, row, col, &ok);
+    if (!v) return 0;
+    char* end = NULL;
+    errno = 0;
+    long long x = strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE) {
+        rs->last_error = _ampg_err_dup("cell is not a 64-bit integer");
+        return 0;
+    }
+    return (i64) x;
+}
+
+static inline double Amalgame_Database_PostgreSQL_GetFloat(AmalgamePgRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = _ampg_cell(rs, row, col, &ok);
+    if (!v) return 0.0;
+    char* end = NULL;
+    double x = strtod(v, &end);   /* accepts NaN, Infinity, -Infinity as sent by postgres */
+    if (end == v || *end != '\0') {
+        rs->last_error = _ampg_err_dup("cell is not a number");
+        return 0.0;
+    }
+    return x;
+}
+
+/* PostgreSQL's text form of a boolean is "t" / "f"; "true" / "false"
+ * and "1" / "0" are accepted too, for text columns holding flags. */
+static inline code_bool Amalgame_Database_PostgreSQL_GetBool(AmalgamePgRows* rs, i64 row, i64 col) {
+    int ok;
+    const char* v = _ampg_cell(rs, row, col, &ok);
+    if (!v) return 0;
+    if (strcmp(v, "t") == 0 || strcmp(v, "true") == 0 || strcmp(v, "1") == 0) return 1;
+    if (strcmp(v, "f") == 0 || strcmp(v, "false") == 0 || strcmp(v, "0") == 0) return 0;
+    rs->last_error = _ampg_err_dup("cell is not a boolean");
+    return 0;
 }
 
 #endif /* AMALGAME_DATABASE_POSTGRESQL_H */

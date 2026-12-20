@@ -36,14 +36,16 @@
 #   Open(connStr) / Close / IsOpen / LastError      lifecycle + diag
 #   Exec(sql)                                       DDL / INSERT / UPDATE / DELETE
 #   QueryAll(sql) → List<List<string>>              SELECT all rows × cols
-#   RowCount(sql)                                   convenience for COUNT(*)-style
 #   Changes                                         rows affected by last Exec
 #   ServerVersion                                   postgres major.minor as string
+# Surface (v0.3): ExecBind / QueryBindAll ($1 placeholders), Begin / Commit / Rollback
+# Surface (v0.4): Query(sql, params) → PgRows + typed accessors
+#   RowCount / ColumnCount / ColumnName / ColumnIndex / IsNull /
+#   GetString / GetInt / GetFloat / GetBool / RowsError
 #
-# Out of scope (v2):
-#   - Parameter binding ($1, $2 style) via PQexecParams
+# Out of scope (later):
 #   - Prepared statement reuse (PQprepare / PQexecPrepared)
-#   - Typed column accessors (AsInt / AsBytes / AsTimestamp)
+#   - Binary-format results (bytea, native timestamps)
 #   - COPY-protocol bulk insert
 #   - Async query mode (PQsendQuery + PQisBusy + PQconsumeInput)
 #   - LISTEN / NOTIFY pub-sub (PQnotifies)
@@ -57,9 +59,9 @@
 
 [package]
 name              = "amalgame-database-postgresql"
-version           = "0.3.0"
+version           = "0.4.0"
 license           = "Apache-2.0"
-description       = "PostgreSQL binding for Amalgame — dynamic-linked to system libpq. v0.3 adds parameter binding ($1 placeholders via PQexecParams) and transactions."
+description       = "PostgreSQL binding for Amalgame — dynamic-linked to system libpq. Parameter binding ($1 placeholders), transactions, and since v0.4 typed result sets: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.8.40"
 schema-version    = 1
@@ -104,5 +106,18 @@ QueryBindAll   = { returns = "AmalgameList*", returns_generic = "List<List<strin
 Begin          = { returns = "code_bool" }
 Commit         = { returns = "code_bool" }
 Rollback       = { returns = "code_bool" }
+# v0.4: typed result sets. Query keeps SQL NULL apart from '' and
+# parses cells on demand; see the header for the error model.
+Query          = { returns = "AmalgamePgRows*" }
+RowCount       = { returns = "i64" }
+ColumnCount    = { returns = "i64" }
+ColumnName     = { returns = "code_string" }
+ColumnIndex    = { returns = "i64" }
+IsNull         = { returns = "code_bool" }
+GetString      = { returns = "code_string" }
+GetInt         = { returns = "i64" }
+GetFloat       = { returns = "double" }
+GetBool        = { returns = "code_bool" }
+RowsError      = { returns = "code_string" }
 
 [dependencies]

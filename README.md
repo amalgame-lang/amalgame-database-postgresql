@@ -91,6 +91,15 @@ PostgreSQL.Close(db)
 | `PostgreSQL.Begin(db)` | `bool` | Start transaction (v0.3+) |
 | `PostgreSQL.Commit(db)` | `bool` | Commit transaction (v0.3+) |
 | `PostgreSQL.Rollback(db)` | `bool` | Roll back transaction (v0.3+) |
+| `PostgreSQL.Query(db, sql, params)` | `PgRows` | Parameterised statement, typed result set (v0.4+) |
+| `PostgreSQL.RowCount(rows)` / `ColumnCount(rows)` | `int` | Result shape (v0.4+) |
+| `PostgreSQL.ColumnName(rows, col)` / `ColumnIndex(rows, name)` | `string` / `int` | Column names; `ColumnIndex` gives -1 for an unknown name (v0.4+) |
+| `PostgreSQL.IsNull(rows, row, col)` | `bool` | SQL NULL, distinct from `''` (v0.4+) |
+| `PostgreSQL.GetString(rows, row, col)` | `string` | Cell text; `""` for NULL (v0.4+) |
+| `PostgreSQL.GetInt(rows, row, col)` | `int` | 64-bit integer (v0.4+) |
+| `PostgreSQL.GetFloat(rows, row, col)` | `float` | Double precision (v0.4+) |
+| `PostgreSQL.GetBool(rows, row, col)` | `bool` | `t`/`f`, `true`/`false`, `1`/`0` (v0.4+) |
+| `PostgreSQL.RowsError(rows)` | `string` | Query error, or the last accessor error (v0.4+) |
 
 ### Parameter binding (v0.3+)
 
@@ -124,18 +133,47 @@ Sensitive credentials should come from env vars (`PGHOST`,
 the conn string omits the matching keyword. See
 [libpq's environment variables](https://www.postgresql.org/docs/current/libpq-envars.html).
 
-## Pixel layout / data model
+### Typed result sets (v0.4+)
 
-The v1 surface stringifies every cell via `PQgetvalue` (libpq's
-text mode). NULL cells materialise as the empty string — callers
-that need to distinguish `NULL` from `''` should use parameter
-binding + typed accessors in v2.
+```amalgame
+let params: List<string> = new List<string>()
+params.Add("18")
+let rows = PostgreSQL.Query(db,
+    "SELECT id, name, score, active FROM users WHERE age >= $1 ORDER BY id", params)
+if (String_Length(PostgreSQL.RowsError(rows)) > 0) {
+    Console.WriteLine("query failed: " + PostgreSQL.RowsError(rows))
+    return
+}
+let nameCol: int = PostgreSQL.ColumnIndex(rows, "name")
+for i in 0..PostgreSQL.RowCount(rows) {
+    let id: int       = PostgreSQL.GetInt(rows, i, 0)
+    let name: string  = if (PostgreSQL.IsNull(rows, i, nameCol)) { "(none)" } else { PostgreSQL.GetString(rows, i, nameCol) }
+    let score: float  = PostgreSQL.GetFloat(rows, i, 2)
+    let active: bool  = PostgreSQL.GetBool(rows, i, 3)
+}
+```
 
-## Deferred to v2
+`Query` takes the same `$1`, `$2` parameters as `ExecBind` (pass an
+empty list when there are none) and also works for
+`INSERT … RETURNING`. It copies the result once; the accessors then
+parse cells on demand.
 
-- Parameter binding via `PQexecParams` (`$1`, `$2`)
+Accessors never crash. A NULL cell, an out-of-range index or a
+cell that does not parse returns the zero value (`0`, `0.0`,
+`false`, `""`); the last two also set `RowsError(rows)`. Use
+`IsNull` to tell a SQL NULL from a real `0` or `''`.
+
+## Data model
+
+`QueryAll` and `QueryBindAll` stringify every cell via `PQgetvalue`
+(libpq's text mode), and NULL cells materialise as the empty
+string. Use `Query` (v0.4+) when NULL must stay distinct from `''`
+or when you want numbers and booleans.
+
+## Not yet supported
+
 - Prepared statement reuse (`PQprepare` + `PQexecPrepared`)
-- Typed column accessors (`AsInt(col)`, `AsBytes(col)`, `AsTimestamp(col)`)
+- Binary-format results (`bytea`, timestamps as native types)
 - COPY-protocol bulk insert / bulk export
 - Async query mode (`PQsendQuery` + `PQisBusy` + `PQconsumeInput`)
 - `LISTEN` / `NOTIFY` pub-sub (`PQnotifies`)
