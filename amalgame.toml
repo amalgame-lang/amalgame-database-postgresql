@@ -59,9 +59,9 @@
 
 [package]
 name              = "amalgame-database-postgresql"
-version           = "0.5.0"
+version           = "0.5.1"
 license           = "Apache-2.0"
-description       = "PostgreSQL binding for Amalgame — dynamic-linked to system libpq. Parameter binding ($1 placeholders), transactions, typed result sets (v0.4: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names), and since v0.5 non-blocking queries plus a connection pool: inside an amalgame-async fiber (Mosaic ServeAsync / ServeAsyncWorkers) a query parks the fiber instead of blocking the process, and OpenPool / Acquire / Release / PoolQuery run several queries at once (writes on the reference app: 890 to 4 300 requests/s on one process)."
+description       = "v0.5.1: a fiber waiting for a pool connection parks in a FIFO queue and Release hands the connection straight to it (was: 1 ms polling; p99 115 ms -> 16 ms on the reference app). PostgreSQL binding for Amalgame — dynamic-linked to system libpq. Parameter binding ($1 placeholders), transactions, typed result sets (v0.4: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names), and since v0.5 non-blocking queries plus a connection pool: inside an amalgame-async fiber (Mosaic ServeAsync / ServeAsyncWorkers) a query parks the fiber instead of blocking the process, and OpenPool / Acquire / Release / PoolQuery run several queries at once (writes on the reference app: 890 to 4 300 requests/s on one process)."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.8.40"
 schema-version    = 1

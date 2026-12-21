@@ -705,9 +705,10 @@ static inline code_bool Amalgame_Database_PostgreSQL_GetBool(AmalgamePgRows* rs,
  *
  * Connections open lazily, up to `size`, so a pool created before
  * ServeAsyncWorkers forks holds no connection yet: each worker process
- * opens its own. Acquire never hands one connection to two callers; it
- * waits (the fiber sleeps 1 ms at a time, a thread sleeps 1 ms) until a
- * connection is released. Release rolls back a transaction left open
+ * opens its own. Acquire never hands one connection to two callers.
+ * When all are busy, a fiber parks in a FIFO queue and Release hands the
+ * connection straight to the longest waiter (no polling, no barging);
+ * a thread outside any fiber retries every 1 ms. Release rolls back a transaction left open
  * and drops a broken connection, so the next Acquire gets a clean one.
  * Thread-safe; with fibers everything stays on one thread.
  * ───────────────────────────────────────────────────────────────── */
@@ -720,7 +721,17 @@ typedef struct AmalgamePgPool {
     AmalgamePostgreSQL**  idle;      /* stack of idle connections */
     pthread_mutex_t       mu;
     char*                 last_error;
+    struct _AmpgWaiter*   wait_head;  /* v0.5.1: fibers parked in Acquire, FIFO */
+    struct _AmpgWaiter*   wait_tail;
 } AmalgamePgPool;
+
+/* v0.5.1: one parked fiber. Lives on the waiting fiber's own stack
+ * (scanned by the GC) for as long as it is queued. */
+typedef struct _AmpgWaiter {
+    void*                 fiber;      /* AmalgameFiber* */
+    AmalgamePostgreSQL*   db;         /* handed over by Release, or NULL */
+    struct _AmpgWaiter*   next;
+} _AmpgWaiter;
 
 static inline AmalgamePgPool* Amalgame_Database_PostgreSQL_OpenPool(code_string connStr, i64 size) {
     AmalgamePgPool* p = (AmalgamePgPool*) GC_MALLOC(sizeof(AmalgamePgPool));
@@ -731,6 +742,8 @@ static inline AmalgamePgPool* Amalgame_Database_PostgreSQL_OpenPool(code_string 
     p->idle = (AmalgamePostgreSQL**) GC_MALLOC((size_t) p->size * sizeof(AmalgamePostgreSQL*));
     pthread_mutex_init(&p->mu, NULL);
     p->last_error = _ampg_err_dup("");
+    p->wait_head = NULL;
+    p->wait_tail = NULL;
     return p;
 }
 
@@ -743,6 +756,28 @@ static inline void _ampg_pause_1ms(void) {
 #else
     struct timespec ts; ts.tv_sec = 0; ts.tv_nsec = 1000000;
     nanosleep(&ts, NULL);
+#endif
+}
+
+/* Called with p->mu held. Wakes the longest-waiting fiber, handing it
+ * `db` (NULL means "a slot freed up: open a new connection").
+ * Returns 1 if a waiter took it. */
+static inline int _ampg_wake_waiter(AmalgamePgPool* p, AmalgamePostgreSQL* db) {
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+    _AmpgWaiter* w = p->wait_head;
+    if (!w) return 0;
+    p->wait_head = w->next;
+    if (!p->wait_head) p->wait_tail = NULL;
+    w->next = NULL;
+    w->db = db;
+    AmalgameFiber* f = (AmalgameFiber*) w->fiber;
+    f->state = AMASYNC_READY;
+    _amasync_ready_push(f);
+    if (_amasync_sched.waiting_count > 0) _amasync_sched.waiting_count--;
+    return 1;
+#else
+    (void) p; (void) db;
+    return 0;
 #endif
 }
 
@@ -769,6 +804,25 @@ static inline AmalgamePostgreSQL* Amalgame_Database_PostgreSQL_Acquire(AmalgameP
             }
             return db;
         }
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+        if (_ampg_in_fiber()) {
+            /* Park until Release hands us a connection (or frees a slot).
+             * Unlock before yielding: other fibers run in between. */
+            AmalgameFiber* f = _amasync_sched.current;
+            _AmpgWaiter w;
+            w.fiber = f;
+            w.db = NULL;
+            w.next = NULL;
+            if (p->wait_tail) p->wait_tail->next = &w; else p->wait_head = &w;
+            p->wait_tail = &w;
+            f->state = AMASYNC_WAITING;
+            _amasync_sched.waiting_count++;
+            pthread_mutex_unlock(&p->mu);
+            _amasync_yield_to_main(f);
+            if (w.db) return w.db;
+            continue;              /* a slot was freed: try again */
+        }
+#endif
         pthread_mutex_unlock(&p->mu);
         _ampg_pause_1ms();
     }
@@ -781,6 +835,7 @@ static inline void Amalgame_Database_PostgreSQL_Release(AmalgamePgPool* p, Amalg
         Amalgame_Database_PostgreSQL_Close(db);
         pthread_mutex_lock(&p->mu);
         p->opened--;
+        _ampg_wake_waiter(p, NULL);        /* it may open a fresh one */
         pthread_mutex_unlock(&p->mu);
         return;
     }
@@ -789,7 +844,9 @@ static inline void Amalgame_Database_PostgreSQL_Release(AmalgamePgPool* p, Amalg
         if (r) PQclear(r);
     }
     pthread_mutex_lock(&p->mu);
-    if (p->nidle < p->size) {
+    if (_ampg_wake_waiter(p, db)) {        /* straight to the longest waiter */
+        pthread_mutex_unlock(&p->mu);
+    } else if (p->nidle < p->size) {
         p->idle[p->nidle++] = db;
         pthread_mutex_unlock(&p->mu);
     } else {

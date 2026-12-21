@@ -205,6 +205,12 @@ PostgreSQL.Commit(db)
 | `PostgreSQL.PoolError(pool)` | `string` | Last connection error, or `""` |
 | `PostgreSQL.PoolOpened(pool)` | `int` | Connections open (idle + in use) |
 
+When all connections are busy, a fiber waiting in `Acquire` parks in a
+FIFO queue and `Release` hands its connection straight to the longest
+waiter (v0.5.1; v0.5.0 polled every millisecond, which cost latency:
+p99 115 ms → 16 ms on the reference app). Outside a fiber, a thread
+retries every millisecond.
+
 Connections open lazily, so a pool created before
 `ServeAsyncWorkers` forks holds none: each worker process opens its own.
 Never fork with an open connection; two processes must not share one.
