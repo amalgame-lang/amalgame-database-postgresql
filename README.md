@@ -170,12 +170,58 @@ cell that does not parse returns the zero value (`0`, `0.0`,
 string. Use `Query` (v0.4+) when NULL must stay distinct from `''`
 or when you want numbers and booleans.
 
+## Non-blocking queries and connection pool (v0.5+)
+
+Every query is sent with `PQsendQuery` / `PQsendQueryParams` and the
+answer is awaited on the connection socket. Inside an
+[amalgame-async](https://github.com/amalgame-lang/amalgame-async) fiber,
+which is where Mosaic's `ServeAsync` / `ServeAsyncWorkers` run handlers,
+the fiber parks and the process keeps serving other requests. Anywhere
+else the thread waits, as before. Nothing changes in the API.
+
+One connection still runs one query at a time. To run several at once,
+use a pool:
+
+```amalgame
+let pool = PostgreSQL.OpenPool("", 10)       // PG* env vars, up to 10 connections
+
+// One statement: acquire, query, release.
+let rows = PostgreSQL.PoolQuery(pool, "SELECT body FROM notes WHERE id = $1", params)
+
+// Several statements on the same connection (a transaction):
+let db = PostgreSQL.Acquire(pool)
+defer PostgreSQL.Release(pool, db)
+PostgreSQL.Begin(db)
+// ... Query / ExecBind ...
+PostgreSQL.Commit(db)
+```
+
+| Method | Returns | Notes |
+|---|---|---|
+| `PostgreSQL.OpenPool(connStr, size)` | `AmalgamePgPool*` | Opens nothing yet; connections open on demand, up to `size` |
+| `PostgreSQL.Acquire(pool)` | `AmalgamePostgreSQL*` | A free connection; waits while all are busy. Closed handle + `PoolError` if the server is unreachable |
+| `PostgreSQL.Release(pool, db)` | `void` | Always call it (`defer`). Rolls back a transaction left open; drops a broken connection |
+| `PostgreSQL.PoolQuery(pool, sql, params)` | `AmalgamePgRows*` | Acquire + `Query` + Release |
+| `PostgreSQL.PoolError(pool)` | `string` | Last connection error, or `""` |
+| `PostgreSQL.PoolOpened(pool)` | `int` | Connections open (idle + in use) |
+
+Connections open lazily, so a pool created before
+`ServeAsyncWorkers` forks holds none: each worker process opens its own.
+Never fork with an open connection; two processes must not share one.
+
+On the Mosaic reference app (one indexed read or one INSERT per request,
+`wrk -c128`), moving from one blocking connection to a 10-connection pool
+took one process from 6 600 to 12 400 reads/s and from 890 to 4 300
+writes/s.
+
+Fibers park only on Linux (epoll). On macOS and Windows queries block
+the calling thread, as before.
+
 ## Not yet supported
 
 - Prepared statement reuse (`PQprepare` + `PQexecPrepared`)
 - Binary-format results (`bytea`, timestamps as native types)
 - COPY-protocol bulk insert / bulk export
-- Async query mode (`PQsendQuery` + `PQisBusy` + `PQconsumeInput`)
 - `LISTEN` / `NOTIFY` pub-sub (`PQnotifies`)
 - Cursor-based streaming for large result sets
 - SSL/TLS-specific controls (libpq already handles TLS via the
@@ -185,9 +231,10 @@ or when you want numbers and booleans.
 
 `AmalgamePostgreSQL*` is single-owner. Concurrent `Exec` /
 `QueryAll` calls against the same handle from different threads
-will interleave wire bytes — libpq is **not** internally
-thread-safe for shared connections. Use distinct handles per
-thread. Async / pipelined query lands in v2.
+or fibers will interleave wire bytes — libpq is **not** internally
+thread-safe for shared connections. Use a pool (`Acquire` never hands
+one connection to two callers) or distinct handles per thread. The
+pool itself is thread-safe.
 
 ## Tests
 

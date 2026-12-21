@@ -198,6 +198,12 @@ run_test "query returning + injection"     "[PASS] query returning + injection f
 run_test "query error reported"            "[PASS] query error reported"
 
 run_test "Close drops connection" "[PASS] Close drops connection"
+run_test "pool opens lazily"               "[PASS] pool opens lazily"
+run_test "pool acquire + query"            "[PASS] pool acquire + query"
+run_test "pool reuses a connection"        "[PASS] pool reuses a released connection"
+run_test "release rolls back"              "[PASS] release rolls back an open transaction"
+run_test "pool grows to its size"          "[PASS] pool grows to its size"
+run_test "pool unreachable server"         "[PASS] pool reports an unreachable server"
 
 echo ""
 echo "────────────────────────────────────────────"

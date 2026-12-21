@@ -78,6 +78,81 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ── Non-blocking queries (v0.5) ──────────────────────────────────
+ * Every query goes through _ampg_run: PQsendQuery[Params], then wait
+ * for the answer on the connection socket. Inside an amalgame-async
+ * fiber (ServeAsync / ServeAsyncWorkers) the fiber parks on the socket
+ * and the scheduler runs other connections meanwhile; anywhere else the
+ * thread waits in poll(), exactly like the blocking calls before. The
+ * async header is optional: without it, or off Linux, the poll() path
+ * is used. One connection still serves one query at a time — use a
+ * pool (OpenPool / Acquire / Release) to run several in parallel. */
+#if defined(__has_include)
+#  if defined(__linux__) && __has_include("Amalgame_Async.h")   /* epoll only: no async warning elsewhere */
+#    include "Amalgame_Async.h"
+#    define AMPG_HAS_ASYNC 1
+#  endif
+#endif
+#ifndef AMPG_HAS_ASYNC
+#  define AMPG_HAS_ASYNC 0
+#endif
+#ifdef _WIN32
+#  include <windows.h>
+#else
+#  include <poll.h>
+#  include <time.h>
+#endif
+#include <pthread.h>
+
+static inline int _ampg_in_fiber(void) {
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+    return Amalgame_Async_FiberCurrentId() != 0;
+#else
+    return 0;
+#endif
+}
+
+/* Wait until the connection socket is readable. 1 = ready (or unknown:
+ * the caller re-checks with PQconsumeInput), 0 = no socket. */
+static inline int _ampg_wait_readable(PGconn* c) {
+    int fd = PQsocket(c);
+    if (fd < 0) return 0;
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+    if (_ampg_in_fiber() && Amalgame_Async_WaitFdReadable((i64) fd, -1)) return 1;
+#endif
+#ifdef _WIN32
+    Sleep(1);   /* no new link dependency (ws2_32) for a poll; libpq re-checks */
+#else
+    struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0;
+    while (poll(&p, 1, -1) < 0 && errno == EINTR) { }
+#endif
+    return 1;
+}
+
+/* Run one statement; n < 0 means no parameters (PQsendQuery, which also
+ * accepts several statements). Returns the last result like PQexec, or
+ * NULL when the query could not be sent or the connection broke. */
+static inline PGresult* _ampg_run(PGconn* c, const char* sql, int n, const char* const* values) {
+    int sent = (n < 0) ? PQsendQuery(c, sql)
+                       : PQsendQueryParams(c, sql, n, NULL, values, NULL, NULL, 0);
+    if (!sent) return NULL;
+    PGresult* last = NULL;
+    for (;;) {
+        while (PQisBusy(c)) {
+            if (!_ampg_wait_readable(c) || !PQconsumeInput(c)) {
+                if (last) PQclear(last);
+                while (PQgetResult(c) != NULL) { }   /* drain what libpq still holds */
+                return NULL;
+            }
+        }
+        PGresult* r = PQgetResult(c);
+        if (!r) break;
+        if (last) PQclear(last);
+        last = r;
+    }
+    return last;
+}
+
 typedef struct AmalgamePostgreSQL {
     PGconn*  conn;         /* the libpq connection; NULL when closed */
     char*    last_error;   /* GC-strdup'd, or NULL */
@@ -198,7 +273,7 @@ static inline code_bool Amalgame_Database_PostgreSQL_Exec(
         db->last_error = _ampg_err_dup("null sql");
         return 0;
     }
-    PGresult* r = PQexec(db->conn, sql);
+    PGresult* r = _ampg_run(db->conn, sql, -1, NULL);
     if (!r) {
         db->last_error = _ampg_err_from_conn(db->conn);
         return 0;
@@ -235,7 +310,7 @@ static inline AmalgameList* Amalgame_Database_PostgreSQL_QueryAll(
         db->last_error = _ampg_err_dup("null sql");
         return rows;
     }
-    PGresult* r = PQexec(db->conn, sql);
+    PGresult* r = _ampg_run(db->conn, sql, -1, NULL);
     if (!r) {
         db->last_error = _ampg_err_from_conn(db->conn);
         return rows;
@@ -321,7 +396,7 @@ static inline code_bool Amalgame_Database_PostgreSQL_ExecBind(
     int n = params ? (int) AmalgameList_size(params) : 0;
     const char* stack[16];
     const char** values = _ampg_build_param_values(params, n, stack, 16);
-    PGresult* r = PQexecParams(db->conn, sql, n, NULL, values, NULL, NULL, 0);
+    PGresult* r = _ampg_run(db->conn, sql, n, values);
     if (values != stack) free((void*) values);
     if (!r) {
         db->last_error = _ampg_err_from_conn(db->conn);
@@ -355,7 +430,7 @@ static inline AmalgameList* Amalgame_Database_PostgreSQL_QueryBindAll(
     int n = params ? (int) AmalgameList_size(params) : 0;
     const char* stack[16];
     const char** values = _ampg_build_param_values(params, n, stack, 16);
-    PGresult* r = PQexecParams(db->conn, sql, n, NULL, values, NULL, NULL, 0);
+    PGresult* r = _ampg_run(db->conn, sql, n, values);
     if (values != stack) free((void*) values);
     if (!r) {
         db->last_error = _ampg_err_from_conn(db->conn);
@@ -481,7 +556,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
     int n = params ? (int) AmalgameList_size(params) : 0;
     const char* stack[16];
     const char** values = _ampg_build_param_values(params, n, stack, 16);
-    PGresult* r = PQexecParams(db->conn, sql, n, NULL, values, NULL, NULL, 0);
+    PGresult* r = _ampg_run(db->conn, sql, n, values);
     if (values != stack) free((void*) values);
     if (!r) {
         db->last_error = _ampg_err_from_conn(db->conn);
@@ -618,6 +693,130 @@ static inline code_bool Amalgame_Database_PostgreSQL_GetBool(AmalgamePgRows* rs,
     if (strcmp(v, "f") == 0 || strcmp(v, "false") == 0 || strcmp(v, "0") == 0) return 0;
     rs->last_error = _ampg_err_dup("cell is not a boolean");
     return 0;
+}
+
+/* ─────────────────────────────────────────────────────────────────
+ * Connection pool (v0.5)
+ *
+ *   let pool = PostgreSQL.OpenPool(connStr, 10)
+ *   let db = PostgreSQL.Acquire(pool)      // waits when all are busy
+ *   ... Query / ExecBind / Begin / Commit on db ...
+ *   PostgreSQL.Release(pool, db)           // always, e.g. with defer
+ *
+ * Connections open lazily, up to `size`, so a pool created before
+ * ServeAsyncWorkers forks holds no connection yet: each worker process
+ * opens its own. Acquire never hands one connection to two callers; it
+ * waits (the fiber sleeps 1 ms at a time, a thread sleeps 1 ms) until a
+ * connection is released. Release rolls back a transaction left open
+ * and drops a broken connection, so the next Acquire gets a clean one.
+ * Thread-safe; with fibers everything stays on one thread.
+ * ───────────────────────────────────────────────────────────────── */
+
+typedef struct AmalgamePgPool {
+    char*                 conninfo;
+    int                   size;
+    int                   opened;    /* connections alive, idle or in use */
+    int                   nidle;
+    AmalgamePostgreSQL**  idle;      /* stack of idle connections */
+    pthread_mutex_t       mu;
+    char*                 last_error;
+} AmalgamePgPool;
+
+static inline AmalgamePgPool* Amalgame_Database_PostgreSQL_OpenPool(code_string connStr, i64 size) {
+    AmalgamePgPool* p = (AmalgamePgPool*) GC_MALLOC(sizeof(AmalgamePgPool));
+    p->conninfo = _ampg_err_dup(connStr ? connStr : "");
+    p->size = size > 0 ? (int) size : 10;
+    p->opened = 0;
+    p->nidle = 0;
+    p->idle = (AmalgamePostgreSQL**) GC_MALLOC((size_t) p->size * sizeof(AmalgamePostgreSQL*));
+    pthread_mutex_init(&p->mu, NULL);
+    p->last_error = _ampg_err_dup("");
+    return p;
+}
+
+static inline void _ampg_pause_1ms(void) {
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+    if (_ampg_in_fiber()) { Amalgame_Async_FiberSleep(1); return; }
+#endif
+#ifdef _WIN32
+    Sleep(1);
+#else
+    struct timespec ts; ts.tv_sec = 0; ts.tv_nsec = 1000000;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* A connection from the pool, or a closed handle (IsOpen false,
+ * LastError set) when the database cannot be reached. */
+static inline AmalgamePostgreSQL* Amalgame_Database_PostgreSQL_Acquire(AmalgamePgPool* p) {
+    if (!p) return Amalgame_Database_PostgreSQL_Open(NULL);
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        if (p->nidle > 0) {
+            AmalgamePostgreSQL* db = p->idle[--p->nidle];
+            pthread_mutex_unlock(&p->mu);
+            return db;
+        }
+        if (p->opened < p->size) {
+            p->opened++;
+            pthread_mutex_unlock(&p->mu);
+            AmalgamePostgreSQL* db = Amalgame_Database_PostgreSQL_Open(p->conninfo);
+            if (!db->conn) {
+                pthread_mutex_lock(&p->mu);
+                p->opened--;
+                p->last_error = db->last_error;
+                pthread_mutex_unlock(&p->mu);
+            }
+            return db;
+        }
+        pthread_mutex_unlock(&p->mu);
+        _ampg_pause_1ms();
+    }
+}
+
+static inline void Amalgame_Database_PostgreSQL_Release(AmalgamePgPool* p, AmalgamePostgreSQL* db) {
+    if (!p || !db) return;
+    if (!db->conn) return;                 /* failed Acquire: nothing counted */
+    if (PQstatus(db->conn) != CONNECTION_OK) {
+        Amalgame_Database_PostgreSQL_Close(db);
+        pthread_mutex_lock(&p->mu);
+        p->opened--;
+        pthread_mutex_unlock(&p->mu);
+        return;
+    }
+    if (PQtransactionStatus(db->conn) != PQTRANS_IDLE) {
+        PGresult* r = _ampg_run(db->conn, "ROLLBACK", -1, NULL);
+        if (r) PQclear(r);
+    }
+    pthread_mutex_lock(&p->mu);
+    if (p->nidle < p->size) {
+        p->idle[p->nidle++] = db;
+        pthread_mutex_unlock(&p->mu);
+    } else {
+        p->opened--;
+        pthread_mutex_unlock(&p->mu);
+        Amalgame_Database_PostgreSQL_Close(db);
+    }
+}
+
+/* Error of the last connection the pool failed to open, or "". */
+static inline code_string Amalgame_Database_PostgreSQL_PoolError(AmalgamePgPool* p) {
+    if (!p || !p->last_error) return (code_string) "";
+    return p->last_error;
+}
+
+/* Connections currently open (idle + in use). */
+static inline i64 Amalgame_Database_PostgreSQL_PoolOpened(AmalgamePgPool* p) {
+    return p ? (i64) p->opened : 0;
+}
+
+/* One statement on a pooled connection: Acquire, Query, Release. */
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_PoolQuery(
+        AmalgamePgPool* p, code_string sql, AmalgameList* params) {
+    AmalgamePostgreSQL* db = Amalgame_Database_PostgreSQL_Acquire(p);
+    AmalgamePgRows* rs = Amalgame_Database_PostgreSQL_Query(db, sql, params);
+    Amalgame_Database_PostgreSQL_Release(p, db);
+    return rs;
 }
 
 #endif /* AMALGAME_DATABASE_POSTGRESQL_H */

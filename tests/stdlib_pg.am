@@ -283,5 +283,57 @@ public class Program {
         } else {
             Console.WriteLine("[FAIL] still open after Close")
         }
+
+        // v0.5: connection pool.
+        let pool = PostgreSQL.OpenPool("", 2)
+        if (PostgreSQL.PoolOpened(pool) == 0) {
+            Console.WriteLine("[PASS] pool opens lazily")
+        } else {
+            Console.WriteLine("[FAIL] pool opened connections early")
+        }
+        let a = PostgreSQL.Acquire(pool)
+        let none: List<string> = new List<string>()
+        let one = PostgreSQL.Query(a, "SELECT 1", none)
+        if (PostgreSQL.IsOpen(a) && PostgreSQL.GetInt(one, 0, 0) == 1) {
+            Console.WriteLine("[PASS] pool acquire + query")
+        } else {
+            Console.WriteLine("[FAIL] pool acquire: " + PostgreSQL.PoolError(pool))
+        }
+        PostgreSQL.Release(pool, a)
+        let again = PostgreSQL.Acquire(pool)
+        if (PostgreSQL.PoolOpened(pool) == 1) {
+            Console.WriteLine("[PASS] pool reuses a released connection")
+        } else {
+            Console.WriteLine("[FAIL] pool opened " + String_FromInt(PostgreSQL.PoolOpened(pool)))
+        }
+        // A transaction left open is rolled back by Release.
+        PostgreSQL.Exec(again, "CREATE TABLE IF NOT EXISTS amctest_pool (v INT)")
+        PostgreSQL.Exec(again, "DELETE FROM amctest_pool")
+        PostgreSQL.Begin(again)
+        PostgreSQL.Exec(again, "INSERT INTO amctest_pool VALUES (1)")
+        PostgreSQL.Release(pool, again)
+        let cnt = PostgreSQL.PoolQuery(pool, "SELECT count(*) FROM amctest_pool", none)
+        if (PostgreSQL.GetInt(cnt, 0, 0) == 0) {
+            Console.WriteLine("[PASS] release rolls back an open transaction")
+        } else {
+            Console.WriteLine("[FAIL] open transaction survived Release")
+        }
+        let b1 = PostgreSQL.Acquire(pool)
+        let b2 = PostgreSQL.Acquire(pool)
+        if (PostgreSQL.PoolOpened(pool) == 2 && PostgreSQL.IsOpen(b1) && PostgreSQL.IsOpen(b2)) {
+            Console.WriteLine("[PASS] pool grows to its size")
+        } else {
+            Console.WriteLine("[FAIL] pool size")
+        }
+        PostgreSQL.Exec(b1, "DROP TABLE amctest_pool")
+        PostgreSQL.Release(pool, b1)
+        PostgreSQL.Release(pool, b2)
+        let badPool = PostgreSQL.OpenPool("host=127.0.0.1 port=1 connect_timeout=2", 1)
+        let nc = PostgreSQL.Acquire(badPool)
+        if (!PostgreSQL.IsOpen(nc) && String_Length(PostgreSQL.PoolError(badPool)) > 0 && PostgreSQL.PoolOpened(badPool) == 0) {
+            Console.WriteLine("[PASS] pool reports an unreachable server")
+        } else {
+            Console.WriteLine("[FAIL] unreachable server not reported")
+        }
     }
 }
