@@ -175,7 +175,7 @@ static inline code_string _ampg_err_dup(const char* msg) {
 static inline code_string _ampg_err_from_conn(PGconn* c) {
     if (!c) return _ampg_err_dup("null connection");
     const char* raw = PQerrorMessage(c);
-    if (!raw || !*raw) return _ampg_err_dup("");
+    if (!raw || !*raw) return (code_string) "";
     size_t n = strlen(raw);
     while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) n--;
     char* p = (char*) code_alloc(n + 1);
@@ -188,7 +188,7 @@ static inline code_string _ampg_err_from_conn(PGconn* c) {
 static inline code_string _ampg_err_from_result(PGresult* r) {
     if (!r) return _ampg_err_dup("null result");
     const char* raw = PQresultErrorMessage(r);
-    if (!raw || !*raw) return _ampg_err_dup("");
+    if (!raw || !*raw) return (code_string) "";
     size_t n = strlen(raw);
     while (n > 0 && (raw[n - 1] == '\n' || raw[n - 1] == '\r')) n--;
     char* p = (char*) code_alloc(n + 1);
@@ -287,7 +287,7 @@ static inline code_bool Amalgame_Database_PostgreSQL_Exec(
     const char* tuples = PQcmdTuples(r);
     db->last_changes = (tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0;
     PQclear(r);
-    db->last_error = _ampg_err_dup("");
+    db->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return 1;
 }
 
@@ -338,7 +338,7 @@ static inline AmalgameList* Amalgame_Database_PostgreSQL_QueryAll(
     }
     db->last_changes = (i64) nrows;
     PQclear(r);
-    db->last_error = _ampg_err_dup("");
+    db->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return rows;
 }
 
@@ -411,7 +411,7 @@ static inline code_bool Amalgame_Database_PostgreSQL_ExecBind(
     const char* tuples = PQcmdTuples(r);
     db->last_changes = (tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0;
     PQclear(r);
-    db->last_error = _ampg_err_dup("");
+    db->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return 1;
 }
 
@@ -458,7 +458,7 @@ static inline AmalgameList* Amalgame_Database_PostgreSQL_QueryBindAll(
     }
     db->last_changes = (i64) nrows;
     PQclear(r);
-    db->last_error = _ampg_err_dup("");
+    db->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return rows;
 }
 
@@ -535,7 +535,7 @@ static inline AmalgamePgRows* _ampg_rows_alloc(void) {
     rs->ncols = 0;
     rs->values = NULL;
     rs->names = NULL;
-    rs->last_error = _ampg_err_dup("");
+    rs->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return rs;
 }
 
@@ -596,7 +596,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
     db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
                      : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
     PQclear(r);
-    db->last_error = _ampg_err_dup("");
+    db->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     return rs;
 }
 
@@ -741,7 +741,7 @@ static inline AmalgamePgPool* Amalgame_Database_PostgreSQL_OpenPool(code_string 
     p->nidle = 0;
     p->idle = (AmalgamePostgreSQL**) GC_MALLOC((size_t) p->size * sizeof(AmalgamePostgreSQL*));
     pthread_mutex_init(&p->mu, NULL);
-    p->last_error = _ampg_err_dup("");
+    p->last_error = (char*) ""; /* v0.5.2: no allocation on success */
     p->wait_head = NULL;
     p->wait_tail = NULL;
     return p;
