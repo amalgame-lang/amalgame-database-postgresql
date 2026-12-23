@@ -103,6 +103,15 @@
 #  include <time.h>
 #endif
 #include <pthread.h>
+/* AMM phase 2 prototype (branch feature/amm-proto, not released): a pool
+ * connection opened during a request outlives it, so it is allocated
+ * outside the request region (persist). The hooks are defined by an AMM
+ * build (tools/amm-proto/amm_proto.h in the amc repository); elsewhere
+ * they compile to nothing. */
+#ifndef AMM_PERSIST_BEGIN
+#  define AMM_PERSIST_BEGIN() ((void*) 0)
+#  define AMM_PERSIST_END(s)  ((void) (s))
+#endif
 
 static inline int _ampg_in_fiber(void) {
 #if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
@@ -795,7 +804,9 @@ static inline AmalgamePostgreSQL* Amalgame_Database_PostgreSQL_Acquire(AmalgameP
         if (p->opened < p->size) {
             p->opened++;
             pthread_mutex_unlock(&p->mu);
+            void* amm_saved = AMM_PERSIST_BEGIN();
             AmalgamePostgreSQL* db = Amalgame_Database_PostgreSQL_Open(p->conninfo);
+            AMM_PERSIST_END(amm_saved);
             if (!db->conn) {
                 pthread_mutex_lock(&p->mu);
                 p->opened--;
