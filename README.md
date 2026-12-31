@@ -223,12 +223,92 @@ writes/s.
 Fibers park only on Linux (epoll). On macOS and Windows queries block
 the calling thread, as before.
 
+## LISTEN / NOTIFY, COPY and prepared statements (v0.6+)
+
+### LISTEN / NOTIFY
+
+```amalgame
+let events = PostgreSQL.Open("")            // a dedicated connection, not a pooled one
+PostgreSQL.Listen(events, "note_events")
+while (true) {
+    let n = PostgreSQL.WaitNotification(events, 1000)   // ms; -1 = no limit
+    if (PostgreSQL.NotificationReceived(n)) {
+        Console.WriteLine(PostgreSQL.NotificationChannel(n) + ": " + PostgreSQL.NotificationPayload(n))
+    }
+}
+
+// From any connection, pooled ones included:
+PostgreSQL.Notify(db, "note_events", "note 42 changed")
+```
+
+| Method | Returns | Notes |
+|---|---|---|
+| `PostgreSQL.Listen(db, channel)` | `bool` | The channel name is quoted: any text is allowed, dots and case included |
+| `PostgreSQL.Unlisten(db, channel)` | `bool` | `"*"` stops every channel |
+| `PostgreSQL.Notify(db, channel, payload)` | `bool` | `pg_notify(channel, payload)`, sent with bound parameters |
+| `PostgreSQL.WaitNotification(db, timeoutMs)` | `AmalgamePgNotification*` | Never null. `0` only returns what has already arrived |
+| `PostgreSQL.NotificationReceived(n)` | `bool` | `false` on timeout or error (see `LastError(db)`) |
+| `PostgreSQL.NotificationChannel(n)` / `NotificationPayload(n)` | `string` | |
+| `PostgreSQL.NotificationPid(n)` | `int` | Backend process that sent it |
+
+Inside an amalgame-async fiber, `WaitNotification` parks the fiber on the
+connection socket, so one fiber can wait for events while the others
+serve requests. Elsewhere the thread waits. Notifications that arrive
+while the listening connection runs a query are kept and returned
+first. NOTIFY is transactional: a notification sent inside a
+transaction is delivered at `COMMIT`. Keep the listening connection out
+of a pool: `Release` would hand it to another caller.
+
+### COPY FROM STDIN (bulk load)
+
+```amalgame
+let cols: List<string> = new List<string>()
+cols.Add("user_id")
+cols.Add("title")
+let rows: List<List<string>> = new List<List<string>>()
+// ... one List<string> per row, one string per column ...
+let n: int = PostgreSQL.CopyFrom(db, "notes", cols, rows)   // rows copied, or -1
+```
+
+`CopyFrom` sends the rows with the COPY protocol in text format, in
+64 KB chunks: one round trip for the whole set instead of one `INSERT`
+per row. Values are escaped (tabs, newlines, backslashes), so any
+string arrives as written; a null element is SQL `NULL`. The table
+name may be `schema.table`. Table and column names are quoted as
+identifiers, so they are case-sensitive. On error the result is `-1`,
+`LastError(db)` says why, and the server keeps none of the rows.
+
+### Prepared statements
+
+```amalgame
+// By name:
+PostgreSQL.Prepare(db, "note_by_id", "SELECT title FROM notes WHERE id = $1")
+let rows = PostgreSQL.QueryPrepared(db, "note_by_id", params)
+
+// Or let the binding prepare once per connection and reuse:
+let rows = PostgreSQL.QueryCached(db, "SELECT title FROM notes WHERE id = $1", params)
+let rows = PostgreSQL.PoolQueryCached(pool, "SELECT title FROM notes WHERE id = $1", params)
+```
+
+| Method | Returns | Notes |
+|---|---|---|
+| `PostgreSQL.Prepare(db, name, sql)` | `bool` | `PQprepare`: parsed and planned once on that connection |
+| `PostgreSQL.QueryPrepared(db, name, params)` | `AmalgamePgRows*` | Same result and error model as `Query` |
+| `PostgreSQL.ExecPrepared(db, name, params)` | `bool` | For statements without rows; `Changes(db)` is set |
+| `PostgreSQL.QueryCached(db, sql, params)` | `AmalgamePgRows*` | Prepares the SQL text the first time this connection runs it, then reuses it |
+| `PostgreSQL.PoolQueryCached(pool, sql, params)` | `AmalgamePgRows*` | Acquire + `QueryCached` + Release |
+
+A prepared statement belongs to one connection. `QueryCached` keeps
+track of which connection has prepared which SQL text. If the server
+no longer knows a statement (`DISCARD ALL`, `DEALLOCATE`), it prepares
+it again once, without the caller noticing. Use it for statements that
+run often with different parameters. SQL built by string concatenation
+would fill the cache with one entry per variant.
+
 ## Not yet supported
 
-- Prepared statement reuse (`PQprepare` + `PQexecPrepared`)
 - Binary-format results (`bytea`, timestamps as native types)
-- COPY-protocol bulk insert / bulk export
-- `LISTEN` / `NOTIFY` pub-sub (`PQnotifies`)
+- COPY-protocol bulk export (`COPY ... TO STDOUT`)
 - Cursor-based streaming for large result sets
 - SSL/TLS-specific controls (libpq already handles TLS via the
   conn string automatically — `sslmode=require` etc.)

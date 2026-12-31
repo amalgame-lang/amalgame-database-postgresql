@@ -335,5 +335,149 @@ public class Program {
         } else {
             Console.WriteLine("[FAIL] unreachable server not reported")
         }
+
+        // v0.6: LISTEN / NOTIFY.
+        let lis = PostgreSQL.Open("")
+        let snd = PostgreSQL.Open("")
+        let empty: List<string> = new List<string>()
+        PostgreSQL.Listen(lis, "amc_test_ch")
+        let n0 = PostgreSQL.WaitNotification(lis, 150)
+        if (PostgreSQL.Listen(lis, "Mixed Case.ch") && !PostgreSQL.NotificationReceived(n0)
+                && String_Length(PostgreSQL.LastError(lis)) == 0) {
+            Console.WriteLine("[PASS] wait notification times out")
+        } else {
+            Console.WriteLine("[FAIL] wait notification timeout: " + PostgreSQL.LastError(lis))
+        }
+        PostgreSQL.Notify(snd, "amc_test_ch", "hello\tworld")
+        let n1 = PostgreSQL.WaitNotification(lis, 5000)
+        if (PostgreSQL.NotificationReceived(n1) && PostgreSQL.NotificationChannel(n1) == "amc_test_ch"
+                && PostgreSQL.NotificationPayload(n1) == "hello\tworld" && PostgreSQL.NotificationPid(n1) > 0) {
+            Console.WriteLine("[PASS] notify reaches listener")
+        } else {
+            Console.WriteLine("[FAIL] notify: " + PostgreSQL.LastError(lis))
+        }
+        // Sent while the listener runs a query: kept, returned without waiting.
+        PostgreSQL.Notify(snd, "Mixed Case.ch", "two")
+        PostgreSQL.Query(lis, "SELECT pg_sleep(0.2)", empty)
+        let n2 = PostgreSQL.WaitNotification(lis, 0)
+        if (PostgreSQL.NotificationReceived(n2) && PostgreSQL.NotificationChannel(n2) == "Mixed Case.ch"
+                && PostgreSQL.NotificationPayload(n2) == "two") {
+            Console.WriteLine("[PASS] notification kept across a query")
+        } else {
+            Console.WriteLine("[FAIL] notification lost across a query")
+        }
+        PostgreSQL.Unlisten(lis, "*")
+        PostgreSQL.Notify(snd, "amc_test_ch", "late")
+        let n3 = PostgreSQL.WaitNotification(lis, 300)
+        if (!PostgreSQL.NotificationReceived(n3)) {
+            Console.WriteLine("[PASS] unlisten stops notifications")
+        } else {
+            Console.WriteLine("[FAIL] got a notification after unlisten")
+        }
+
+        // v0.6: COPY FROM STDIN.
+        PostgreSQL.Exec(snd, "DROP TABLE IF EXISTS amctest_copy")
+        PostgreSQL.Exec(snd, "CREATE TABLE amctest_copy (id INT, title TEXT, note TEXT)")
+        let cols: List<string> = new List<string>()
+        cols.Add("id")
+        cols.Add("title")
+        let rowsIn: List<List<string>> = new List<List<string>>()
+        let r1: List<string> = new List<string>()
+        r1.Add("1")
+        r1.Add("tab\there")
+        rowsIn.Add(r1)
+        let r2: List<string> = new List<string>()
+        r2.Add("2")
+        r2.Add("line\nbreak \\ back")
+        rowsIn.Add(r2)
+        let r3: List<string> = new List<string>()
+        r3.Add("3")
+        r3.Add("\\N")
+        rowsIn.Add(r3)
+        let copied = PostgreSQL.CopyFrom(snd, "amctest_copy", cols, rowsIn)
+        let back = PostgreSQL.Query(snd, "SELECT title, note IS NULL FROM amctest_copy ORDER BY id", empty)
+        if (copied == 3 && PostgreSQL.RowCount(back) == 3 && PostgreSQL.GetString(back, 0, 0) == "tab\there"
+                && PostgreSQL.GetString(back, 1, 0) == "line\nbreak \\ back"
+                && PostgreSQL.GetString(back, 2, 0) == "\\N" && PostgreSQL.GetBool(back, 0, 1)) {
+            Console.WriteLine("[PASS] copy from escapes text")
+        } else {
+            Console.WriteLine("[FAIL] copy from: " + String_FromInt(copied) + " " + PostgreSQL.LastError(snd))
+        }
+        let many: List<List<string>> = new List<List<string>>()
+        var i = 0
+        while (i < 20000) {
+            let r: List<string> = new List<string>()
+            r.Add(String_FromInt(i + 10))
+            r.Add("row number " + String_FromInt(i))
+            many.Add(r)
+            i = i + 1
+        }
+        let big = PostgreSQL.CopyFrom(snd, "amctest_copy", cols, many)
+        let total = PostgreSQL.Query(snd, "SELECT count(*), max(id) FROM amctest_copy", empty)
+        if (big == 20000 && PostgreSQL.GetInt(total, 0, 0) == 20003 && PostgreSQL.GetInt(total, 0, 1) == 20009) {
+            Console.WriteLine("[PASS] copy from 20000 rows")
+        } else {
+            Console.WriteLine("[FAIL] copy from 20000 rows: " + String_FromInt(big) + " " + PostgreSQL.LastError(snd))
+        }
+        let badRows: List<List<string>> = new List<List<string>>()
+        let rb: List<string> = new List<string>()
+        rb.Add("not a number")
+        rb.Add("x")
+        badRows.Add(rb)
+        let bad1 = PostgreSQL.CopyFrom(snd, "amctest_copy", cols, badRows)
+        let badCols: List<string> = new List<string>()
+        badCols.Add("nope")
+        let bad2 = PostgreSQL.CopyFrom(snd, "amctest_copy", badCols, badRows)
+        let badErr = PostgreSQL.LastError(snd)
+        let after = PostgreSQL.Query(snd, "SELECT count(*) FROM amctest_copy", empty)
+        if (bad1 == -1 && bad2 == -1 && String_Length(badErr) > 0
+                && PostgreSQL.GetInt(after, 0, 0) == 20003) {
+            Console.WriteLine("[PASS] copy from reports errors")
+        } else {
+            Console.WriteLine("[FAIL] copy from errors: " + String_FromInt(bad1) + " " + String_FromInt(bad2))
+        }
+        PostgreSQL.Exec(snd, "DROP TABLE amctest_copy")
+
+        // v0.6: prepared statements.
+        let pp: List<string> = new List<string>()
+        pp.Add("41")
+        let prepOk = PostgreSQL.Prepare(snd, "amc_plus_one", "SELECT $1::int + 1")
+        let p1 = PostgreSQL.QueryPrepared(snd, "amc_plus_one", pp)
+        if (prepOk && PostgreSQL.GetInt(p1, 0, 0) == 42) {
+            Console.WriteLine("[PASS] prepare + query prepared")
+        } else {
+            Console.WriteLine("[FAIL] prepare: " + PostgreSQL.LastError(snd))
+        }
+        let p2 = PostgreSQL.QueryPrepared(snd, "amc_missing", pp)
+        if (!PostgreSQL.ExecPrepared(snd, "amc_missing", pp) && String_Length(PostgreSQL.RowsError(p2)) > 0) {
+            Console.WriteLine("[PASS] unknown prepared statement reported")
+        } else {
+            Console.WriteLine("[FAIL] unknown prepared statement")
+        }
+        let c1 = PostgreSQL.QueryCached(snd, "SELECT $1::int * 2", pp)
+        let c2 = PostgreSQL.QueryCached(snd, "SELECT $1::int * 2", pp)
+        let ps = PostgreSQL.Query(snd, "SELECT count(*) FROM pg_prepared_statements WHERE statement = 'SELECT $1::int * 2'", empty)
+        if (PostgreSQL.GetInt(c1, 0, 0) == 82 && PostgreSQL.GetInt(c2, 0, 0) == 82 && PostgreSQL.GetInt(ps, 0, 0) == 1) {
+            Console.WriteLine("[PASS] query cached prepares once")
+        } else {
+            Console.WriteLine("[FAIL] query cached: " + PostgreSQL.LastError(snd))
+        }
+        PostgreSQL.Exec(snd, "DEALLOCATE ALL")
+        let c3 = PostgreSQL.QueryCached(snd, "SELECT $1::int * 2", pp)
+        if (PostgreSQL.GetInt(c3, 0, 0) == 82 && String_Length(PostgreSQL.RowsError(c3)) == 0) {
+            Console.WriteLine("[PASS] query cached survives deallocate")
+        } else {
+            Console.WriteLine("[FAIL] query cached after deallocate: " + PostgreSQL.RowsError(c3))
+        }
+        let cpool = PostgreSQL.OpenPool("", 2)
+        let pc1 = PostgreSQL.PoolQueryCached(cpool, "SELECT $1::int - 1", pp)
+        let pc2 = PostgreSQL.PoolQueryCached(cpool, "SELECT $1::int - 1", pp)
+        if (PostgreSQL.GetInt(pc1, 0, 0) == 40 && PostgreSQL.GetInt(pc2, 0, 0) == 40) {
+            Console.WriteLine("[PASS] pool query cached")
+        } else {
+            Console.WriteLine("[FAIL] pool query cached: " + PostgreSQL.PoolError(cpool))
+        }
+        PostgreSQL.Close(lis)
+        PostgreSQL.Close(snd)
     }
 }
