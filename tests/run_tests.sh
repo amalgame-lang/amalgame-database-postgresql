@@ -205,6 +205,20 @@ run_test "release rolls back"              "[PASS] release rolls back an open tr
 run_test "pool grows to its size"          "[PASS] pool grows to its size"
 run_test "pool unreachable server"         "[PASS] pool reports an unreachable server"
 
+# ── v0.6: LISTEN / NOTIFY, COPY, prepared statements ──
+run_test "wait notification timeout"      "[PASS] wait notification times out"
+run_test "notify reaches listener"        "[PASS] notify reaches listener"
+run_test "notification across a query"    "[PASS] notification kept across a query"
+run_test "unlisten"                       "[PASS] unlisten stops notifications"
+run_test "copy from escapes text"         "[PASS] copy from escapes text"
+run_test "copy from 20000 rows"           "[PASS] copy from 20000 rows"
+run_test "copy from reports errors"       "[PASS] copy from reports errors"
+run_test "prepare + query prepared"       "[PASS] prepare + query prepared"
+run_test "unknown prepared statement"     "[PASS] unknown prepared statement reported"
+run_test "query cached prepares once"     "[PASS] query cached prepares once"
+run_test "query cached after deallocate"  "[PASS] query cached survives deallocate"
+run_test "pool query cached"              "[PASS] pool query cached"
+
 echo ""
 echo "────────────────────────────────────────────"
 echo -e "  ${GREEN}PASS: $PASS${NC}  |  ${RED}FAIL: $FAIL${NC}  |  ${YELLOW}SKIP: $SKIP${NC}"

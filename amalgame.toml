@@ -42,13 +42,12 @@
 # Surface (v0.4): Query(sql, params) → PgRows + typed accessors
 #   RowCount / ColumnCount / ColumnName / ColumnIndex / IsNull /
 #   GetString / GetInt / GetFloat / GetBool / RowsError
+# Surface (v0.5): OpenPool / Acquire / Release / PoolQuery, fiber-aware waits
+# Surface (v0.6): Listen / Unlisten / Notify / WaitNotification, CopyFrom,
+#   Prepare / QueryPrepared / ExecPrepared, QueryCached / PoolQueryCached
 #
 # Out of scope (later):
-#   - Prepared statement reuse (PQprepare / PQexecPrepared)
 #   - Binary-format results (bytea, native timestamps)
-#   - COPY-protocol bulk insert
-#   - Async query mode (PQsendQuery + PQisBusy + PQconsumeInput)
-#   - LISTEN / NOTIFY pub-sub (PQnotifies)
 #   - Cursor support for large result sets
 #   - SSL/TLS controls (libpq handles it via the connstr automatically)
 #
@@ -59,9 +58,9 @@
 
 [package]
 name              = "amalgame-database-postgresql"
-version           = "0.5.2"
+version           = "0.6.0"
 license           = "Apache-2.0"
-description       = "v0.5.2: a successful Exec / Query no longer allocates an empty error string (one allocation per call, kept alive by the pooled connection). v0.5.1: a fiber waiting for a pool connection parks in a FIFO queue and Release hands the connection straight to it (was: 1 ms polling; p99 115 ms -> 16 ms on the reference app). PostgreSQL binding for Amalgame — dynamic-linked to system libpq. Parameter binding ($1 placeholders), transactions, typed result sets (v0.4: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names), and since v0.5 non-blocking queries plus a connection pool: inside an amalgame-async fiber (Mosaic ServeAsync / ServeAsyncWorkers) a query parks the fiber instead of blocking the process, and OpenPool / Acquire / Release / PoolQuery run several queries at once (writes on the reference app: 890 to 4 300 requests/s on one process)."
+description       = "v0.6.0: LISTEN / NOTIFY (Listen, Unlisten, Notify, WaitNotification: parks the fiber inside amalgame-async), COPY FROM STDIN bulk load (CopyFrom) and prepared statements (Prepare, QueryPrepared, ExecPrepared, plus QueryCached / PoolQueryCached that prepare once per connection and reuse). v0.5.2: a successful Exec / Query no longer allocates an empty error string (one allocation per call, kept alive by the pooled connection). v0.5.1: a fiber waiting for a pool connection parks in a FIFO queue and Release hands the connection straight to it (was: 1 ms polling; p99 115 ms -> 16 ms on the reference app). PostgreSQL binding for Amalgame — dynamic-linked to system libpq. Parameter binding ($1 placeholders), transactions, typed result sets (v0.4: Query() with GetInt / GetFloat / GetBool / GetString / IsNull and column names), and since v0.5 non-blocking queries plus a connection pool: inside an amalgame-async fiber (Mosaic ServeAsync / ServeAsyncWorkers) a query parks the fiber instead of blocking the process, and OpenPool / Acquire / Release / PoolQuery run several queries at once (writes on the reference app: 890 to 4 300 requests/s on one process)."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.8.40"
 schema-version    = 1
@@ -127,5 +126,20 @@ Release        = { returns = "void" }
 PoolError      = { returns = "code_string" }
 PoolOpened     = { returns = "i64" }
 PoolQuery      = { returns = "AmalgamePgRows*" }
+# v0.6: LISTEN / NOTIFY, COPY FROM STDIN, prepared statements.
+Listen               = { returns = "code_bool" }
+Unlisten             = { returns = "code_bool" }
+Notify               = { returns = "code_bool" }
+WaitNotification     = { returns = "AmalgamePgNotification*" }
+NotificationReceived = { returns = "code_bool" }
+NotificationChannel  = { returns = "code_string" }
+NotificationPayload  = { returns = "code_string" }
+NotificationPid      = { returns = "i64" }
+CopyFrom             = { returns = "i64" }
+Prepare              = { returns = "code_bool" }
+QueryPrepared        = { returns = "AmalgamePgRows*" }
+ExecPrepared         = { returns = "code_bool" }
+QueryCached          = { returns = "AmalgamePgRows*" }
+PoolQueryCached      = { returns = "AmalgamePgRows*" }
 
 [dependencies]

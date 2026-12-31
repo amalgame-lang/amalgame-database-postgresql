@@ -887,4 +887,541 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_PoolQuery(
     return rs;
 }
 
+/* ═════════════════════════════════════════════════════════════════
+ * v0.6 — LISTEN / NOTIFY, COPY FROM STDIN, prepared statements (#3)
+ *
+ * Additive only: new functions and private structs; the existing
+ * structs (AmalgamePostgreSQL, AmalgamePgRows, AmalgamePgPool) and
+ * functions are unchanged.
+ * ═════════════════════════════════════════════════════════════════ */
+
+/* Wait until the connection socket is readable or `timeout_ms` passes
+ * (< 0 = no limit). 1 = readable, 0 = timeout, -1 = no socket. Parks
+ * the fiber inside amalgame-async, poll()s elsewhere. */
+static inline int _ampg_wait_readable_ms(PGconn* c, i64 timeout_ms) {
+    int fd = PQsocket(c);
+    if (fd < 0) return -1;
+#if AMPG_HAS_ASYNC && AMASYNC_HAS_EPOLL
+    if (_ampg_in_fiber()) return Amalgame_Async_WaitFdReadable((i64) fd, timeout_ms) ? 1 : 0;
+#endif
+#ifdef _WIN32
+    (void) timeout_ms;
+    Sleep(1);
+    return 1;
+#else
+    struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0;
+    int t = timeout_ms < 0 ? -1 : (timeout_ms > 2147483647 ? 2147483647 : (int) timeout_ms);
+    int rc;
+    while ((rc = poll(&p, 1, t)) < 0 && errno == EINTR) { }
+    return rc > 0 ? 1 : 0;
+#endif
+}
+
+static inline i64 _ampg_now_ms(void) {
+#ifdef _WIN32
+    return (i64) GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (i64) ts.tv_sec * 1000 + (i64) (ts.tv_nsec / 1000000);
+#endif
+}
+
+/* Collect the results of a statement already sent; like _ampg_run's
+ * loop. NULL when the connection broke. */
+static inline PGresult* _ampg_collect(PGconn* c) {
+    PGresult* last = NULL;
+    for (;;) {
+        while (PQisBusy(c)) {
+            if (!_ampg_wait_readable(c) || !PQconsumeInput(c)) {
+                if (last) PQclear(last);
+                while (PQgetResult(c) != NULL) { }
+                return NULL;
+            }
+        }
+        PGresult* r = PQgetResult(c);
+        if (!r) break;
+        if (last) PQclear(last);
+        last = r;
+        /* COPY IN / OUT: the caller takes over (PQgetResult would keep
+         * returning the same state). */
+        ExecStatusType st = PQresultStatus(r);
+        if (st == PGRES_COPY_IN || st == PGRES_COPY_OUT || st == PGRES_COPY_BOTH) break;
+    }
+    return last;
+}
+
+/* `name` quoted as an SQL identifier (NULL on failure, error in db).
+ * With `dotted`, a name such as schema.table is quoted part by part;
+ * without, the dots belong to the name (channel names). */
+static inline char* _ampg_ident(AmalgamePostgreSQL* db, const char* name, int dotted) {
+    if (!name || !*name) { db->last_error = _ampg_err_dup("empty identifier"); return NULL; }
+    size_t cap = strlen(name) * 2 + 16, len = 0;
+    char* out = (char*) code_alloc(cap);
+    out[0] = '\0';
+    const char* s = name;
+    for (;;) {
+        const char* dot = dotted ? strchr(s, '.') : NULL;
+        size_t n = dot ? (size_t) (dot - s) : strlen(s);
+        char* q = PQescapeIdentifier(db->conn, s, n);
+        if (!q) { db->last_error = _ampg_err_from_conn(db->conn); return NULL; }
+        size_t qn = strlen(q);
+        while (len + qn + 2 > cap) {
+            char* bigger = (char*) code_alloc(cap * 2);
+            memcpy(bigger, out, len + 1);
+            out = bigger; cap *= 2;
+        }
+        memcpy(out + len, q, qn + 1);
+        len += qn;
+        PQfreemem(q);
+        if (!dot) break;
+        out[len++] = '.'; out[len] = '\0';
+        s = dot + 1;
+    }
+    return out;
+}
+
+/* ── LISTEN / NOTIFY ───────────────────────────────────────────────
+ *
+ *   PostgreSQL.Listen(db, "note_events")
+ *   while (true) {
+ *       let n = PostgreSQL.WaitNotification(db, 1000)   // ms, -1 = forever
+ *       if (PostgreSQL.NotificationReceived(n)) {
+ *           ... PostgreSQL.NotificationChannel(n), NotificationPayload(n)
+ *       }
+ *   }
+ *
+ * Use a dedicated connection (not a pooled one: Release would hand it
+ * to another caller). Inside a fiber, WaitNotification parks it on the
+ * connection socket; elsewhere the thread waits in poll(). Notifications
+ * that arrived while a query ran on the same connection are returned
+ * first, without waiting. NOTIFY is transactional: a notification sent
+ * inside a transaction arrives at COMMIT.
+ * ───────────────────────────────────────────────────────────────── */
+
+typedef struct AmalgamePgNotification {
+    code_bool  received;   /* false: timeout or error (LastError(db)) */
+    char*      channel;
+    char*      payload;
+    i64        pid;        /* backend process that sent it */
+} AmalgamePgNotification;
+
+static inline code_bool _ampg_simple(AmalgamePostgreSQL* db, const char* sql) {
+    PGresult* r = _ampg_run(db->conn, sql, -1, NULL);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return 0; }
+    ExecStatusType st = PQresultStatus(r);
+    if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        PQclear(r);
+        return 0;
+    }
+    PQclear(r);
+    db->last_error = (char*) "";
+    return 1;
+}
+
+static inline code_bool Amalgame_Database_PostgreSQL_Listen(AmalgamePostgreSQL* db, code_string channel) {
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return 0; }
+    char* id = _ampg_ident(db, channel, 0);
+    if (!id) return 0;
+    size_t n = strlen(id) + 8;
+    char* sql = (char*) code_alloc(n);
+    snprintf(sql, n, "LISTEN %s", id);
+    return _ampg_simple(db, sql);
+}
+
+/* Stop listening on `channel`; "*" stops every channel. */
+static inline code_bool Amalgame_Database_PostgreSQL_Unlisten(AmalgamePostgreSQL* db, code_string channel) {
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return 0; }
+    if (channel && strcmp(channel, "*") == 0) return _ampg_simple(db, "UNLISTEN *");
+    char* id = _ampg_ident(db, channel, 0);
+    if (!id) return 0;
+    size_t n = strlen(id) + 10;
+    char* sql = (char*) code_alloc(n);
+    snprintf(sql, n, "UNLISTEN %s", id);
+    return _ampg_simple(db, sql);
+}
+
+/* pg_notify(channel, payload): any connection, pooled ones included. */
+static inline code_bool Amalgame_Database_PostgreSQL_Notify(AmalgamePostgreSQL* db, code_string channel, code_string payload) {
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return 0; }
+    const char* values[2];
+    values[0] = channel ? channel : "";
+    values[1] = payload ? payload : "";
+    PGresult* r = _ampg_run(db->conn, "SELECT pg_notify($1, $2)", 2, values);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return 0; }
+    if (PQresultStatus(r) != PGRES_TUPLES_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        PQclear(r);
+        return 0;
+    }
+    PQclear(r);
+    db->last_error = (char*) "";
+    return 1;
+}
+
+static inline AmalgamePgNotification* _ampg_take_notify(PGconn* c) {
+    PGnotify* n = PQnotifies(c);
+    if (!n) return NULL;
+    AmalgamePgNotification* out = (AmalgamePgNotification*) GC_MALLOC(sizeof(AmalgamePgNotification));
+    out->received = 1;
+    out->channel  = _ampg_err_dup(n->relname ? n->relname : "");
+    out->payload  = _ampg_err_dup(n->extra ? n->extra : "");
+    out->pid      = (i64) n->be_pid;
+    PQfreemem(n);
+    return out;
+}
+
+/* The next notification on a connection that LISTENs, waiting at most
+ * `timeout_ms` (-1 = no limit, 0 = only what has already arrived).
+ * Never NULL: NotificationReceived is false on timeout or error. */
+static inline AmalgamePgNotification* Amalgame_Database_PostgreSQL_WaitNotification(AmalgamePostgreSQL* db, i64 timeout_ms) {
+    AmalgamePgNotification* none = (AmalgamePgNotification*) GC_MALLOC(sizeof(AmalgamePgNotification));
+    none->received = 0;
+    none->channel  = (char*) "";
+    none->payload  = (char*) "";
+    none->pid      = 0;
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return none; }
+    i64 deadline = timeout_ms < 0 ? -1 : _ampg_now_ms() + timeout_ms;
+    AmalgamePgNotification* got = NULL;
+    for (;;) {
+        if (!PQconsumeInput(db->conn)) { db->last_error = _ampg_err_from_conn(db->conn); return none; }
+        got = _ampg_take_notify(db->conn);
+        if (got) { db->last_error = (char*) ""; return got; }
+        i64 left = -1;
+        if (deadline >= 0) {
+            left = deadline - _ampg_now_ms();
+            if (left <= 0) { db->last_error = (char*) ""; return none; }
+        }
+        int w = _ampg_wait_readable_ms(db->conn, left);
+        if (w < 0) { db->last_error = _ampg_err_dup("connection has no socket"); return none; }
+        if (w == 0) {
+            /* Timed out, or the fiber was cancelled: one last look, then
+             * give up (looping would spin on a cancelled fiber). */
+            if (!PQconsumeInput(db->conn)) { db->last_error = _ampg_err_from_conn(db->conn); return none; }
+            got = _ampg_take_notify(db->conn);
+            db->last_error = (char*) "";
+            return got ? got : none;
+        }
+    }
+}
+
+static inline code_bool Amalgame_Database_PostgreSQL_NotificationReceived(AmalgamePgNotification* n) {
+    return n ? n->received : 0;
+}
+static inline code_string Amalgame_Database_PostgreSQL_NotificationChannel(AmalgamePgNotification* n) {
+    return (n && n->channel) ? n->channel : (code_string) "";
+}
+static inline code_string Amalgame_Database_PostgreSQL_NotificationPayload(AmalgamePgNotification* n) {
+    return (n && n->payload) ? n->payload : (code_string) "";
+}
+static inline i64 Amalgame_Database_PostgreSQL_NotificationPid(AmalgamePgNotification* n) {
+    return n ? n->pid : 0;
+}
+
+/* ── COPY FROM STDIN ───────────────────────────────────────────────
+ *
+ *   let n: int = PostgreSQL.CopyFrom(db, "notes", ["user_id", "title"], rows)
+ *
+ * `rows` is a List<List<string>> (one inner list per row, one string
+ * per column, null for SQL NULL). Sent with the COPY protocol in text
+ * format, in 64 KB chunks: one round trip for the whole set instead of
+ * one INSERT per row. Returns the number of rows copied, or -1 with
+ * LastError(db) set (the COPY is then rolled back by the server: no row
+ * of the set is kept). Table and column names are quoted as
+ * identifiers ("schema.table" is quoted part by part).
+ * ───────────────────────────────────────────────────────────────── */
+
+typedef struct { char* buf; size_t len, cap; } _AmpgBuf;
+
+static inline void _ampg_buf_put(_AmpgBuf* b, const char* s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 65536;
+        while (b->len + n + 1 > cap) cap *= 2;
+        char* nb = (char*) realloc(b->buf, cap);
+        if (!nb) return;
+        b->buf = nb; b->cap = cap;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+}
+
+/* One field in COPY text format: \N for NULL, backslash escapes. */
+static inline void _ampg_copy_field(_AmpgBuf* b, const char* v) {
+    if (!v) { _ampg_buf_put(b, "\\N", 2); return; }
+    for (const char* p = v; *p; p++) {
+        switch (*p) {
+            case '\\': _ampg_buf_put(b, "\\\\", 2); break;
+            case '\t': _ampg_buf_put(b, "\\t", 2); break;
+            case '\n': _ampg_buf_put(b, "\\n", 2); break;
+            case '\r': _ampg_buf_put(b, "\\r", 2); break;
+            default:   _ampg_buf_put(b, p, 1); break;
+        }
+    }
+}
+
+static inline int _ampg_copy_flush(PGconn* c, _AmpgBuf* b) {
+    if (b->len == 0) return 1;
+    int rc = PQputCopyData(c, b->buf, (int) b->len);
+    b->len = 0;
+    return rc == 1;
+}
+
+static inline i64 Amalgame_Database_PostgreSQL_CopyFrom(AmalgamePostgreSQL* db, code_string table,
+                                                        AmalgameList* columns, AmalgameList* rows) {
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return -1; }
+    char* tid = _ampg_ident(db, table, 1);
+    if (!tid) return -1;
+    /* COPY <table> (<cols>) FROM STDIN */
+    _AmpgBuf sql = { NULL, 0, 0 };
+    _ampg_buf_put(&sql, "COPY ", 5);
+    _ampg_buf_put(&sql, tid, strlen(tid));
+    int ncols = columns ? (int) AmalgameList_size(columns) : 0;
+    if (ncols > 0) {
+        _ampg_buf_put(&sql, " (", 2);
+        for (int j = 0; j < ncols; j++) {
+            char* cid = _ampg_ident(db, (const char*) AmalgameList_get(columns, j), 0);
+            if (!cid) { free(sql.buf); return -1; }
+            if (j > 0) _ampg_buf_put(&sql, ", ", 2);
+            _ampg_buf_put(&sql, cid, strlen(cid));
+        }
+        _ampg_buf_put(&sql, ")", 1);
+    }
+    _ampg_buf_put(&sql, " FROM STDIN", 11);
+    if (!sql.buf) { db->last_error = _ampg_err_dup("out of memory"); return -1; }
+    sql.buf[sql.len] = '\0';
+    int sent = PQsendQuery(db->conn, sql.buf);
+    free(sql.buf);
+    if (!sent) { db->last_error = _ampg_err_from_conn(db->conn); return -1; }
+    PGresult* r = _ampg_collect(db->conn);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return -1; }
+    if (PQresultStatus(r) != PGRES_COPY_IN) {
+        db->last_error = _ampg_err_from_result(r);
+        PQclear(r);
+        while ((r = PQgetResult(db->conn)) != NULL) PQclear(r);
+        return -1;
+    }
+    PQclear(r);
+    _AmpgBuf data = { NULL, 0, 0 };
+    int ok = 1;
+    int nrows = rows ? (int) AmalgameList_size(rows) : 0;
+    for (int i = 0; i < nrows && ok; i++) {
+        AmalgameList* row = (AmalgameList*) AmalgameList_get(rows, i);
+        int nf = row ? (int) AmalgameList_size(row) : 0;
+        for (int j = 0; j < nf; j++) {
+            if (j > 0) _ampg_buf_put(&data, "\t", 1);
+            _ampg_copy_field(&data, (const char*) AmalgameList_get(row, j));
+        }
+        _ampg_buf_put(&data, "\n", 1);
+        if (data.len >= 65536) ok = _ampg_copy_flush(db->conn, &data);
+    }
+    if (ok) ok = _ampg_copy_flush(db->conn, &data);
+    free(data.buf);
+    if (PQputCopyEnd(db->conn, ok ? NULL : "client error while sending COPY data") != 1) {
+        db->last_error = _ampg_err_from_conn(db->conn);
+        while ((r = PQgetResult(db->conn)) != NULL) PQclear(r);
+        return -1;
+    }
+    r = _ampg_collect(db->conn);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return -1; }
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        PQclear(r);
+        return -1;
+    }
+    const char* tuples = PQcmdTuples(r);
+    i64 copied = (tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0;
+    PQclear(r);
+    db->last_changes = copied;
+    db->last_error = (char*) "";
+    return copied;
+}
+
+/* ── Prepared statements ───────────────────────────────────────────
+ *
+ *   PostgreSQL.Prepare(db, "note_by_id", "SELECT ... WHERE id = $1")
+ *   let rows = PostgreSQL.QueryPrepared(db, "note_by_id", params)
+ *
+ * or let the binding name and cache them per connection:
+ *
+ *   let rows = PostgreSQL.QueryCached(db, "SELECT ... WHERE id = $1", params)
+ *   let rows = PostgreSQL.PoolQueryCached(pool, "SELECT ...", params)
+ *
+ * QueryCached prepares a statement the first time a connection runs
+ * that SQL text and reuses it afterwards: the server parses and plans
+ * it once per connection. The cache lives beside the connection (keyed
+ * by its libpq handle); if the server no longer knows the statement
+ * (DISCARD ALL / DEALLOCATE, a reconnect reusing the handle address)
+ * it is prepared again, once, transparently.
+ * ───────────────────────────────────────────────────────────────── */
+
+static inline AmalgamePgRows* _ampg_rows_from(AmalgamePostgreSQL* db, AmalgamePgRows* rs, PGresult* r) {
+    ExecStatusType st = PQresultStatus(r);
+    if (st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        rs->last_error = db->last_error;
+        PQclear(r);
+        return rs;
+    }
+    int nrows = PQntuples(r);
+    int ncols = PQnfields(r);
+    rs->nrows = nrows;
+    rs->ncols = ncols;
+    rs->names = (char**) GC_MALLOC((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+    for (int j = 0; j < ncols; j++) rs->names[j] = _ampg_err_dup(PQfname(r, j));
+    size_t cells = (size_t) nrows * (size_t) ncols;
+    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
+    for (int i = 0; i < nrows; i++) {
+        for (int j = 0; j < ncols; j++) {
+            char* cell = NULL;
+            if (!PQgetisnull(r, i, j)) {
+                int len = PQgetlength(r, i, j);
+                cell = (char*) code_alloc((size_t) len + 1);
+                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
+                cell[len] = '\0';
+            }
+            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
+        }
+    }
+    const char* tuples = PQcmdTuples(r);
+    db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
+                     : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
+    PQclear(r);
+    db->last_error = (char*) "";
+    return rs;
+}
+
+static inline code_bool Amalgame_Database_PostgreSQL_Prepare(AmalgamePostgreSQL* db, code_string name, code_string sql) {
+    if (!db || !db->conn) { if (db) db->last_error = _ampg_err_dup("connection not open"); return 0; }
+    if (!name || !sql) { db->last_error = _ampg_err_dup("null name or sql"); return 0; }
+    if (!PQsendPrepare(db->conn, name, sql, 0, NULL)) { db->last_error = _ampg_err_from_conn(db->conn); return 0; }
+    PGresult* r = _ampg_collect(db->conn);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return 0; }
+    if (PQresultStatus(r) != PGRES_COMMAND_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        PQclear(r);
+        return 0;
+    }
+    PQclear(r);
+    db->last_error = (char*) "";
+    return 1;
+}
+
+/* Run prepared statement `name`; NULL when it could not be sent. */
+static inline PGresult* _ampg_run_prepared(PGconn* c, const char* name, AmalgameList* params) {
+    int n = params ? (int) AmalgameList_size(params) : 0;
+    const char* stack[16];
+    const char** values = _ampg_build_param_values(params, n, stack, 16);
+    int sent = PQsendQueryPrepared(c, name, n, values, NULL, NULL, 0);
+    if (values != stack) free((void*) values);
+    if (!sent) return NULL;
+    return _ampg_collect(c);
+}
+
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryPrepared(AmalgamePostgreSQL* db, code_string name, AmalgameList* params) {
+    AmalgamePgRows* rs = _ampg_rows_alloc();
+    if (!db || !db->conn) {
+        if (db) db->last_error = _ampg_err_dup("connection not open");
+        rs->last_error = _ampg_err_dup("connection not open");
+        return rs;
+    }
+    if (!name) { db->last_error = _ampg_err_dup("null name"); rs->last_error = db->last_error; return rs; }
+    PGresult* r = _ampg_run_prepared(db->conn, name, params);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); rs->last_error = db->last_error; return rs; }
+    return _ampg_rows_from(db, rs, r);
+}
+
+static inline code_bool Amalgame_Database_PostgreSQL_ExecPrepared(AmalgamePostgreSQL* db, code_string name, AmalgameList* params) {
+    AmalgamePgRows* rs = Amalgame_Database_PostgreSQL_QueryPrepared(db, name, params);
+    return (rs && rs->last_error && rs->last_error[0] == '\0') ? 1 : 0;
+}
+
+/* Statement cache: (libpq handle, SQL text) -> statement name. A small
+ * chained hash table shared by every connection of the process; entries
+ * are GC-allocated and the table is a GC root (static). */
+typedef struct _AmpgStmt {
+    PGconn*            conn;
+    char*              sql;
+    char*              name;
+    struct _AmpgStmt*  next;
+} _AmpgStmt;
+
+#define AMPG_STMT_BUCKETS 1024
+static _AmpgStmt*       _ampg_stmts[AMPG_STMT_BUCKETS];
+static long             _ampg_stmt_seq = 0;
+static pthread_mutex_t  _ampg_stmt_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline size_t _ampg_stmt_hash(PGconn* c, const char* sql) {
+    size_t h = (size_t) c * 2654435761u;
+    for (const char* p = sql; *p; p++) h = h * 31 + (unsigned char) *p;
+    return h % AMPG_STMT_BUCKETS;
+}
+
+static inline _AmpgStmt* _ampg_stmt_find(PGconn* c, const char* sql) {
+    _AmpgStmt* s = _ampg_stmts[_ampg_stmt_hash(c, sql)];
+    for (; s; s = s->next) if (s->conn == c && strcmp(s->sql, sql) == 0) return s;
+    return NULL;
+}
+
+static inline int _ampg_is_missing_stmt(PGresult* r) {
+    const char* code = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
+    return code && strcmp(code, "26000") == 0;   /* invalid_sql_statement_name */
+}
+
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgamePostgreSQL* db, code_string sql, AmalgameList* params) {
+    AmalgamePgRows* rs = _ampg_rows_alloc();
+    if (!db || !db->conn) {
+        if (db) db->last_error = _ampg_err_dup("connection not open");
+        rs->last_error = _ampg_err_dup("connection not open");
+        return rs;
+    }
+    if (!sql) { db->last_error = _ampg_err_dup("null sql"); rs->last_error = db->last_error; return rs; }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pthread_mutex_lock(&_ampg_stmt_mu);
+        _AmpgStmt* s = _ampg_stmt_find(db->conn, sql);
+        pthread_mutex_unlock(&_ampg_stmt_mu);
+        if (!s) {
+            char name[32];
+            pthread_mutex_lock(&_ampg_stmt_mu);
+            long seq = ++_ampg_stmt_seq;
+            pthread_mutex_unlock(&_ampg_stmt_mu);
+            snprintf(name, sizeof name, "_ampg_s%ld", seq);
+            if (!Amalgame_Database_PostgreSQL_Prepare(db, name, sql)) { rs->last_error = db->last_error; return rs; }
+            s = (_AmpgStmt*) GC_MALLOC(sizeof(_AmpgStmt));
+            s->conn = db->conn;
+            s->sql  = _ampg_err_dup(sql);
+            s->name = _ampg_err_dup(name);
+            pthread_mutex_lock(&_ampg_stmt_mu);
+            size_t h = _ampg_stmt_hash(db->conn, sql);
+            s->next = _ampg_stmts[h];
+            _ampg_stmts[h] = s;
+            pthread_mutex_unlock(&_ampg_stmt_mu);
+        }
+        PGresult* r = _ampg_run_prepared(db->conn, s->name, params);
+        if (!r) { db->last_error = _ampg_err_from_conn(db->conn); rs->last_error = db->last_error; return rs; }
+        if (attempt == 0 && PQresultStatus(r) == PGRES_FATAL_ERROR && _ampg_is_missing_stmt(r)) {
+            /* The server forgot it: drop the entry and prepare again. */
+            PQclear(r);
+            pthread_mutex_lock(&_ampg_stmt_mu);
+            size_t h = _ampg_stmt_hash(db->conn, sql);
+            _AmpgStmt** pp = &_ampg_stmts[h];
+            while (*pp) { if (*pp == s) { *pp = s->next; break; } pp = &(*pp)->next; }
+            pthread_mutex_unlock(&_ampg_stmt_mu);
+            continue;
+        }
+        return _ampg_rows_from(db, rs, r);
+    }
+    rs->last_error = db->last_error;
+    return rs;
+}
+
+/* QueryCached on a pooled connection: Acquire, QueryCached, Release. */
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_PoolQueryCached(
+        AmalgamePgPool* p, code_string sql, AmalgameList* params) {
+    AmalgamePostgreSQL* db = Amalgame_Database_PostgreSQL_Acquire(p);
+    AmalgamePgRows* rs = Amalgame_Database_PostgreSQL_QueryCached(db, sql, params);
+    Amalgame_Database_PostgreSQL_Release(p, db);
+    return rs;
+}
+
 #endif /* AMALGAME_DATABASE_POSTGRESQL_H */
