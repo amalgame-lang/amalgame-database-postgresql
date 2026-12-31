@@ -1424,4 +1424,113 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_PoolQueryCached(
     return rs;
 }
 
+/* ═════════════════════════════════════════════════════════════════
+ * AMM phase 9 prototype (branch feature/amm-proto, not released):
+ * region variants of Query / PoolQuery for `@amm` code (amc
+ * docs/memory-management/amm-phase9.md).
+ *
+ * Query__amm(r, ...) is Query with the result set (struct, column
+ * names, cells) allocated in region r instead of the GC; with r == NULL
+ * it allocates on the GC like Query. What it promises, checked by hand
+ * against the code below (the summary amc would read from an annotation):
+ *   - params and sql are borrowed: read during the call (libpq copies
+ *     them into its output buffer), never kept;
+ *   - the result is fresh: nothing else points to it, it may live in r;
+ *   - nothing of r is stored elsewhere: the error strings kept in the
+ *     connection (db->last_error, which outlives the request) stay on
+ *     the GC; the result set points to them (region -> GC is allowed).
+ * The accessors (RowCount, GetString, GetInt, RowsError, ...) work on a
+ * region result unchanged; GetString returns a cell of the result (it
+ * lives as long as the result). Additive: nothing above changes.
+ * Opt out: -DAMALGAME_PG_NO_AMM.
+ * ═════════════════════════════════════════════════════════════════ */
+#if !defined(AMALGAME_PG_NO_AMM) && !defined(AMALGAME_PG_AMM) && defined(__has_include)
+#  if __has_include("amc_region.h")
+#    include "amc_region.h"
+#    define AMALGAME_PG_AMM 1
+#  endif
+#endif
+
+#ifdef AMALGAME_PG_AMM
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query__amm(
+        AmcRegion* reg, AmalgamePostgreSQL* db, code_string sql, AmalgameList* params)
+{
+    AmalgamePgRows* rs = (AmalgamePgRows*) amc_region_alloc_opt(reg, sizeof(AmalgamePgRows));
+    rs->nrows = 0;
+    rs->ncols = 0;
+    rs->values = NULL;
+    rs->names = NULL;
+    rs->last_error = (char*) "";
+    if (!db || !db->conn) {
+        if (db) db->last_error = _ampg_err_dup("connection not open");
+        rs->last_error = _ampg_err_dup("connection not open");
+        return rs;
+    }
+    if (!sql) {
+        db->last_error = _ampg_err_dup("null sql");
+        rs->last_error = db->last_error;
+        return rs;
+    }
+    int n = params ? (int) AmalgameList_size(params) : 0;
+    const char* stack[16];
+    const char** values = _ampg_build_param_values(params, n, stack, 16);
+    PGresult* r = _ampg_run(db->conn, sql, n, values);
+    if (values != stack) free((void*) values);
+    if (!r) {
+        db->last_error = _ampg_err_from_conn(db->conn);
+        rs->last_error = db->last_error;
+        return rs;
+    }
+    ExecStatusType st = PQresultStatus(r);
+    if (st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
+        db->last_error = _ampg_err_from_result(r);
+        rs->last_error = db->last_error;
+        PQclear(r);
+        return rs;
+    }
+    int nrows = PQntuples(r);
+    int ncols = PQnfields(r);
+    rs->nrows = nrows;
+    rs->ncols = ncols;
+    rs->names = (char**) amc_region_alloc_opt(reg, (size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+    for (int j = 0; j < ncols; j++) {
+        const char* nm = PQfname(r, j);
+        size_t ln = nm ? strlen(nm) : 0;
+        char* d = (char*) amc_region_alloc_opt(reg, ln + 1);
+        if (ln > 0) memcpy(d, nm, ln);
+        d[ln] = '\0';
+        rs->names[j] = d;
+    }
+    size_t cells = (size_t) nrows * (size_t) ncols;
+    rs->values = (char**) amc_region_alloc_opt(reg, (cells > 0 ? cells : 1) * sizeof(char*));
+    for (int i = 0; i < nrows; i++) {
+        for (int j = 0; j < ncols; j++) {
+            char* cell = NULL;
+            if (!PQgetisnull(r, i, j)) {
+                int len = PQgetlength(r, i, j);
+                cell = (char*) amc_region_alloc_opt(reg, (size_t) len + 1);
+                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
+                cell[len] = '\0';
+            }
+            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
+        }
+    }
+    const char* tuples = PQcmdTuples(r);
+    db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
+                     : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
+    PQclear(r);
+    db->last_error = (char*) "";
+    return rs;
+}
+
+/* PoolQuery with the result set in region r (see Query__amm). */
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_PoolQuery__amm(
+        AmcRegion* reg, AmalgamePgPool* p, code_string sql, AmalgameList* params) {
+    AmalgamePostgreSQL* db = Amalgame_Database_PostgreSQL_Acquire(p);
+    AmalgamePgRows* rs = Amalgame_Database_PostgreSQL_Query__amm(reg, db, sql, params);
+    Amalgame_Database_PostgreSQL_Release(p, db);
+    return rs;
+}
+#endif /* AMALGAME_PG_AMM */
+
 #endif /* AMALGAME_DATABASE_POSTGRESQL_H */
