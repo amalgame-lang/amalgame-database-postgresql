@@ -477,7 +477,50 @@ public class Program {
         } else {
             Console.WriteLine("[FAIL] pool query cached: " + PostgreSQL.PoolError(cpool))
         }
+
+        // v0.6.1: cells share one block, names are copied in one block
+        // (Query) or reused from the statement (QueryCached).
+        let mix = PostgreSQL.Query(snd, "SELECT 'a' AS x, NULL::text AS y, '' AS z UNION ALL SELECT 'bc', 'd', NULL", empty)
+        if (PostgreSQL.RowCount(mix) == 2 && PostgreSQL.GetString(mix, 0, 0) == "a"
+            && PostgreSQL.IsNull(mix, 0, 1) && !PostgreSQL.IsNull(mix, 0, 2) && PostgreSQL.GetString(mix, 0, 2) == ""
+            && PostgreSQL.GetString(mix, 1, 0) == "bc" && PostgreSQL.GetString(mix, 1, 1) == "d" && PostgreSQL.IsNull(mix, 1, 2)
+            && PostgreSQL.ColumnName(mix, 0) == "x" && PostgreSQL.ColumnName(mix, 2) == "z"
+            && PostgreSQL.ColumnIndex(mix, "y") == 1) {
+            Console.WriteLine("[PASS] cells and names in shared blocks")
+        } else {
+            Console.WriteLine("[FAIL] cells and names in shared blocks")
+        }
+        let wide = PostgreSQL.QueryCached(snd, "SELECT repeat('x', 2000) AS big, g FROM generate_series(1, $1::int) g", pp)
+        if (PostgreSQL.RowCount(wide) == 41 && String_Length(PostgreSQL.GetString(wide, 40, 0)) == 2000
+            && PostgreSQL.GetInt(wide, 40, 1) == 41 && PostgreSQL.ColumnName(wide, 1) == "g") {
+            Console.WriteLine("[PASS] large result, one allocation per cell")
+        } else {
+            Console.WriteLine("[FAIL] large result")
+        }
+        let cn1 = PostgreSQL.QueryCached(snd, "SELECT $1::int AS n, 'v' AS label", pp)
+        let cn2 = PostgreSQL.QueryCached(snd, "SELECT $1::int AS n, 'v' AS label", pp)
+        if (PostgreSQL.ColumnName(cn1, 1) == "label" && PostgreSQL.ColumnName(cn2, 1) == "label"
+            && PostgreSQL.ColumnIndex(cn2, "n") == 0 && PostgreSQL.GetInt(cn2, 0, 0) == 41
+            && PostgreSQL.GetString(cn2, 0, 1) == "v") {
+            Console.WriteLine("[PASS] query cached reuses column names")
+        } else {
+            Console.WriteLine("[FAIL] query cached column names")
+        }
+        // A cell kept after its rows are dropped survives collections.
+        let kept: string = Program.SecondCell(snd)
+        @c { for (int k = 0; k < 200000; k++) (void) GC_MALLOC(64); GC_gcollect(); }
+        if (kept == "second-cell") {
+            Console.WriteLine("[PASS] cell outlives its rows")
+        } else {
+            Console.WriteLine("[FAIL] cell outlives its rows: " + kept)
+        }
         PostgreSQL.Close(lis)
         PostgreSQL.Close(snd)
+    }
+
+    // The second cell of a fresh result; the rows are dropped on return.
+    public static string SecondCell(AmalgamePostgreSQL db) {
+        let rows = PostgreSQL.Query(db, "SELECT 'first-cell' AS a, 'second-cell' AS b", new List<string>())
+        return PostgreSQL.GetString(rows, 0, 1)
     }
 }
