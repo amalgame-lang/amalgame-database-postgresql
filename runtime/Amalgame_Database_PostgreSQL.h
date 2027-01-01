@@ -539,6 +539,72 @@ static inline AmalgamePgRows* _ampg_rows_alloc(void) {
     return rs;
 }
 
+/* v0.6.1: copy a result's column names and cells with few allocations.
+ *
+ * Names: `reuse` (a names array from an earlier result of the same
+ * statement) is taken as is when it holds the same `ncols` names;
+ * otherwise the names are copied into one block, behind one pointer
+ * array (2 allocations instead of 1 + ncols).
+ *
+ * Cells: when their text fits in AMPG_CELL_BLOCK bytes, every non-NULL
+ * cell is copied into one pointer-free block (1 allocation instead of
+ * one per cell); the cells point inside it. A larger result keeps one
+ * allocation per cell, so a cell kept alive never pins a large block.
+ * The GC keeps a block alive through a pointer to any of its bytes.
+ *
+ * Returns the names array the result uses. */
+#define AMPG_CELL_BLOCK 65536
+static inline char** _ampg_fill_rows(AmalgamePgRows* rs, PGresult* r, char** reuse, int reuseN) {
+    int nrows = PQntuples(r);
+    int ncols = PQnfields(r);
+    rs->nrows = nrows;
+    rs->ncols = ncols;
+    char** names = NULL;
+    if (reuse && reuseN == ncols) {
+        names = reuse;
+        for (int j = 0; j < ncols; j++) {
+            const char* f = PQfname(r, j);
+            if (!names[j] || !f || strcmp(names[j], f) != 0) { names = NULL; break; }
+        }
+    }
+    if (!names) {
+        names = (char**) GC_MALLOC((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
+        size_t total = 0;
+        for (int j = 0; j < ncols; j++) { const char* f = PQfname(r, j); total += (f ? strlen(f) : 0) + 1; }
+        char* p = ncols > 0 ? (char*) GC_MALLOC_ATOMIC(total) : NULL;   /* no block without columns */
+        for (int j = 0; j < ncols; j++) {
+            const char* f = PQfname(r, j);
+            size_t n = f ? strlen(f) : 0;
+            if (n) memcpy(p, f, n);
+            p[n] = '\0';
+            names[j] = p;
+            p += n + 1;
+        }
+    }
+    rs->names = names;
+    size_t cells = (size_t) nrows * (size_t) ncols;
+    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
+    size_t text = 0;
+    for (int i = 0; i < nrows && text <= AMPG_CELL_BLOCK; i++)
+        for (int j = 0; j < ncols; j++)
+            if (!PQgetisnull(r, i, j)) text += (size_t) PQgetlength(r, i, j) + 1;
+    char* block = (text > 0 && text <= AMPG_CELL_BLOCK) ? (char*) GC_MALLOC_ATOMIC(text) : NULL;
+    for (int i = 0; i < nrows; i++) {
+        for (int j = 0; j < ncols; j++) {
+            char* cell = NULL;
+            if (!PQgetisnull(r, i, j)) {
+                int len = PQgetlength(r, i, j);
+                if (block) { cell = block; block += (size_t) len + 1; }
+                else cell = (char*) code_alloc((size_t) len + 1);
+                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
+                cell[len] = '\0';
+            }
+            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
+        }
+    }
+    return names;
+}
+
 static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
         AmalgamePostgreSQL* db, code_string sql, AmalgameList* params)
 {
@@ -571,27 +637,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
         return rs;
     }
     int nrows = PQntuples(r);
-    int ncols = PQnfields(r);
-    rs->nrows = nrows;
-    rs->ncols = ncols;
-    rs->names = (char**) GC_MALLOC((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
-    for (int j = 0; j < ncols; j++) {
-        rs->names[j] = _ampg_err_dup(PQfname(r, j));
-    }
-    size_t cells = (size_t) nrows * (size_t) ncols;
-    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
-    for (int i = 0; i < nrows; i++) {
-        for (int j = 0; j < ncols; j++) {
-            char* cell = NULL;
-            if (!PQgetisnull(r, i, j)) {
-                int len = PQgetlength(r, i, j);
-                cell = (char*) code_alloc((size_t) len + 1);
-                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
-                cell[len] = '\0';
-            }
-            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
-        }
-    }
+    _ampg_fill_rows(rs, r, NULL, 0);
     const char* tuples = PQcmdTuples(r);
     db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
                      : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
@@ -1244,7 +1290,9 @@ static inline i64 Amalgame_Database_PostgreSQL_CopyFrom(AmalgamePostgreSQL* db, 
  * it is prepared again, once, transparently.
  * ───────────────────────────────────────────────────────────────── */
 
-static inline AmalgamePgRows* _ampg_rows_from(AmalgamePostgreSQL* db, AmalgamePgRows* rs, PGresult* r) {
+/* `names` (may be NULL): in, a names array to reuse when it still
+ * matches (see _ampg_fill_rows); out, the names array the rows use. */
+static inline AmalgamePgRows* _ampg_rows_from_names(AmalgamePostgreSQL* db, AmalgamePgRows* rs, PGresult* r, char*** names, int* ncols) {
     ExecStatusType st = PQresultStatus(r);
     if (st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
         db->last_error = _ampg_err_from_result(r);
@@ -1253,31 +1301,19 @@ static inline AmalgamePgRows* _ampg_rows_from(AmalgamePostgreSQL* db, AmalgamePg
         return rs;
     }
     int nrows = PQntuples(r);
-    int ncols = PQnfields(r);
-    rs->nrows = nrows;
-    rs->ncols = ncols;
-    rs->names = (char**) GC_MALLOC((size_t)(ncols > 0 ? ncols : 1) * sizeof(char*));
-    for (int j = 0; j < ncols; j++) rs->names[j] = _ampg_err_dup(PQfname(r, j));
-    size_t cells = (size_t) nrows * (size_t) ncols;
-    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
-    for (int i = 0; i < nrows; i++) {
-        for (int j = 0; j < ncols; j++) {
-            char* cell = NULL;
-            if (!PQgetisnull(r, i, j)) {
-                int len = PQgetlength(r, i, j);
-                cell = (char*) code_alloc((size_t) len + 1);
-                if (len > 0) memcpy(cell, PQgetvalue(r, i, j), (size_t) len);
-                cell[len] = '\0';
-            }
-            rs->values[(size_t) i * (size_t) ncols + (size_t) j] = cell;
-        }
-    }
+    char** used = _ampg_fill_rows(rs, r, names ? *names : NULL, ncols ? *ncols : 0);
+    if (names) *names = used;
+    if (ncols) *ncols = rs->ncols;
     const char* tuples = PQcmdTuples(r);
     db->last_changes = (st == PGRES_TUPLES_OK) ? (i64) nrows
                      : ((tuples && *tuples) ? (i64) strtoll(tuples, NULL, 10) : 0);
     PQclear(r);
     db->last_error = (char*) "";
     return rs;
+}
+
+static inline AmalgamePgRows* _ampg_rows_from(AmalgamePostgreSQL* db, AmalgamePgRows* rs, PGresult* r) {
+    return _ampg_rows_from_names(db, rs, r, NULL, NULL);
 }
 
 static inline code_bool Amalgame_Database_PostgreSQL_Prepare(AmalgamePostgreSQL* db, code_string name, code_string sql) {
@@ -1333,6 +1369,8 @@ typedef struct _AmpgStmt {
     char*              sql;
     char*              name;
     struct _AmpgStmt*  next;
+    char**             names;   /* v0.6.1: column names of its last result, reused */
+    int                ncols;
 } _AmpgStmt;
 
 #define AMPG_STMT_BUCKETS 1024
@@ -1386,6 +1424,10 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
             _ampg_stmts[h] = s;
             pthread_mutex_unlock(&_ampg_stmt_mu);
         }
+        pthread_mutex_lock(&_ampg_stmt_mu);
+        char** names = s->names;
+        int ncols = s->ncols;
+        pthread_mutex_unlock(&_ampg_stmt_mu);
         PGresult* r = _ampg_run_prepared(db->conn, s->name, params);
         if (!r) { db->last_error = _ampg_err_from_conn(db->conn); rs->last_error = db->last_error; return rs; }
         if (attempt == 0 && PQresultStatus(r) == PGRES_FATAL_ERROR && _ampg_is_missing_stmt(r)) {
@@ -1398,7 +1440,15 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
             pthread_mutex_unlock(&_ampg_stmt_mu);
             continue;
         }
-        return _ampg_rows_from(db, rs, r);
+        char** before = names;
+        _ampg_rows_from_names(db, rs, r, &names, &ncols);
+        if (names != before) {   /* first result, or the columns changed */
+            pthread_mutex_lock(&_ampg_stmt_mu);
+            s->names = names;
+            s->ncols = ncols;
+            pthread_mutex_unlock(&_ampg_stmt_mu);
+        }
+        return rs;
     }
     rs->last_error = db->last_error;
     return rs;

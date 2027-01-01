@@ -218,6 +218,10 @@ run_test "unknown prepared statement"     "[PASS] unknown prepared statement rep
 run_test "query cached prepares once"     "[PASS] query cached prepares once"
 run_test "query cached after deallocate"  "[PASS] query cached survives deallocate"
 run_test "pool query cached"              "[PASS] pool query cached"
+run_test "cells and names in shared blocks" "[PASS] cells and names in shared blocks"
+run_test "large result per-cell copies"   "[PASS] large result, one allocation per cell"
+run_test "query cached reuses names"      "[PASS] query cached reuses column names"
+run_test "cell outlives its rows"         "[PASS] cell outlives its rows"
 
 echo ""
 echo "────────────────────────────────────────────"
