@@ -554,7 +554,10 @@ static inline AmalgamePgRows* _ampg_rows_alloc(void) {
  *
  * Returns the names array the result uses. */
 #define AMPG_CELL_BLOCK 65536
-static inline char** _ampg_fill_rows(AmalgamePgRows* rs, PGresult* r, char** reuse, int reuseN) {
+/* v0.6.2: `rs->values` may already point at room for every cell, and
+ * `pre` (may be NULL) at room for exactly the text of every non-NULL
+ * cell: see _ampg_rows_for. Otherwise both are allocated here. */
+static inline char** _ampg_fill_rows_in(AmalgamePgRows* rs, PGresult* r, char** reuse, int reuseN, char* pre) {
     int nrows = PQntuples(r);
     int ncols = PQnfields(r);
     rs->nrows = nrows;
@@ -583,12 +586,15 @@ static inline char** _ampg_fill_rows(AmalgamePgRows* rs, PGresult* r, char** reu
     }
     rs->names = names;
     size_t cells = (size_t) nrows * (size_t) ncols;
-    rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
-    size_t text = 0;
-    for (int i = 0; i < nrows && text <= AMPG_CELL_BLOCK; i++)
-        for (int j = 0; j < ncols; j++)
-            if (!PQgetisnull(r, i, j)) text += (size_t) PQgetlength(r, i, j) + 1;
-    char* block = (text > 0 && text <= AMPG_CELL_BLOCK) ? (char*) GC_MALLOC_ATOMIC(text) : NULL;
+    if (!rs->values) rs->values = (char**) GC_MALLOC((cells > 0 ? cells : 1) * sizeof(char*));
+    char* block = pre;
+    if (!block) {
+        size_t text = 0;
+        for (int i = 0; i < nrows && text <= AMPG_CELL_BLOCK; i++)
+            for (int j = 0; j < ncols; j++)
+                if (!PQgetisnull(r, i, j)) text += (size_t) PQgetlength(r, i, j) + 1;
+        block = (text > 0 && text <= AMPG_CELL_BLOCK) ? (char*) GC_MALLOC_ATOMIC(text) : NULL;
+    }
     for (int i = 0; i < nrows; i++) {
         for (int j = 0; j < ncols; j++) {
             char* cell = NULL;
@@ -603,6 +609,45 @@ static inline char** _ampg_fill_rows(AmalgamePgRows* rs, PGresult* r, char** reu
         }
     }
     return names;
+}
+
+static inline char** _ampg_fill_rows(AmalgamePgRows* rs, PGresult* r, char** reuse, int reuseN) {
+    return _ampg_fill_rows_in(rs, r, reuse, reuseN, NULL);
+}
+
+/* v0.6.2: the PgRows for result `r`, with its cell pointers and, when
+ * their text is at most AMPG_SMALL_TEXT bytes, the text too, in one
+ * allocation (three before: the PgRows, the pointers, the text). The
+ * pointers and the cells point inside the block, so this needs the
+ * collector to recognize interior pointers (bdwgc's default); without
+ * it, or for a failed result, a plain PgRows, filled as before. The
+ * text shares a block the collector scans: small, and cell text read
+ * as a word is never a heap address. `*pre` is the text room, or NULL
+ * (the text then gets its own block, as before). */
+#define AMPG_SMALL_TEXT 4096
+static inline AmalgamePgRows* _ampg_rows_for(PGresult* r, char** pre) {
+    *pre = NULL;
+    ExecStatusType st = PQresultStatus(r);
+    if ((st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) || !GC_get_all_interior_pointers())
+        return _ampg_rows_alloc();
+    int nrows = PQntuples(r);
+    int ncols = PQnfields(r);
+    size_t cells = (size_t) nrows * (size_t) ncols;
+    size_t text = 0;
+    for (int i = 0; i < nrows && text <= AMPG_SMALL_TEXT; i++)
+        for (int j = 0; j < ncols; j++)
+            if (!PQgetisnull(r, i, j)) text += (size_t) PQgetlength(r, i, j) + 1;
+    if (text > AMPG_SMALL_TEXT) text = 0;
+    size_t vbytes = (cells > 0 ? cells : 1) * sizeof(char*);
+    char* b = (char*) GC_MALLOC(sizeof(AmalgamePgRows) + vbytes + text);
+    AmalgamePgRows* rs = (AmalgamePgRows*) (void*) b;
+    rs->nrows = 0;
+    rs->ncols = 0;
+    rs->values = (char**) (void*) (b + sizeof(AmalgamePgRows));
+    rs->names = NULL;
+    rs->last_error = (char*) "";
+    if (text > 0) *pre = b + sizeof(AmalgamePgRows) + vbytes;
+    return rs;
 }
 
 static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_Query(
@@ -1293,6 +1338,9 @@ static inline i64 Amalgame_Database_PostgreSQL_CopyFrom(AmalgamePostgreSQL* db, 
 /* `names` (may be NULL): in, a names array to reuse when it still
  * matches (see _ampg_fill_rows); out, the names array the rows use. */
 static inline AmalgamePgRows* _ampg_rows_from_names(AmalgamePostgreSQL* db, AmalgamePgRows* rs, PGresult* r, char*** names, int* ncols) {
+    /* v0.6.2: rs NULL = make it for r (one block: _ampg_rows_for). */
+    char* pre = NULL;
+    if (!rs) rs = _ampg_rows_for(r, &pre);
     ExecStatusType st = PQresultStatus(r);
     if (st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
         db->last_error = _ampg_err_from_result(r);
@@ -1301,7 +1349,7 @@ static inline AmalgamePgRows* _ampg_rows_from_names(AmalgamePostgreSQL* db, Amal
         return rs;
     }
     int nrows = PQntuples(r);
-    char** used = _ampg_fill_rows(rs, r, names ? *names : NULL, ncols ? *ncols : 0);
+    char** used = _ampg_fill_rows_in(rs, r, names ? *names : NULL, ncols ? *ncols : 0, pre);
     if (names) *names = used;
     if (ncols) *ncols = rs->ncols;
     const char* tuples = PQcmdTuples(r);
@@ -1343,17 +1391,23 @@ static inline PGresult* _ampg_run_prepared(PGconn* c, const char* name, Amalgame
     return _ampg_collect(c);
 }
 
-static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryPrepared(AmalgamePostgreSQL* db, code_string name, AmalgameList* params) {
+/* v0.6.2: a PgRows carrying `err` (the failure paths: the result's
+ * PgRows is made with the result, in one block). */
+static inline AmalgamePgRows* _ampg_rows_failed(char* err) {
     AmalgamePgRows* rs = _ampg_rows_alloc();
+    rs->last_error = err;
+    return rs;
+}
+
+static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryPrepared(AmalgamePostgreSQL* db, code_string name, AmalgameList* params) {
     if (!db || !db->conn) {
         if (db) db->last_error = _ampg_err_dup("connection not open");
-        rs->last_error = _ampg_err_dup("connection not open");
-        return rs;
+        return _ampg_rows_failed(_ampg_err_dup("connection not open"));
     }
-    if (!name) { db->last_error = _ampg_err_dup("null name"); rs->last_error = db->last_error; return rs; }
+    if (!name) { db->last_error = _ampg_err_dup("null name"); return _ampg_rows_failed(db->last_error); }
     PGresult* r = _ampg_run_prepared(db->conn, name, params);
-    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); rs->last_error = db->last_error; return rs; }
-    return _ampg_rows_from(db, rs, r);
+    if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return _ampg_rows_failed(db->last_error); }
+    return _ampg_rows_from(db, NULL, r);
 }
 
 static inline code_bool Amalgame_Database_PostgreSQL_ExecPrepared(AmalgamePostgreSQL* db, code_string name, AmalgameList* params) {
@@ -1396,13 +1450,11 @@ static inline int _ampg_is_missing_stmt(PGresult* r) {
 }
 
 static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgamePostgreSQL* db, code_string sql, AmalgameList* params) {
-    AmalgamePgRows* rs = _ampg_rows_alloc();
     if (!db || !db->conn) {
         if (db) db->last_error = _ampg_err_dup("connection not open");
-        rs->last_error = _ampg_err_dup("connection not open");
-        return rs;
+        return _ampg_rows_failed(_ampg_err_dup("connection not open"));
     }
-    if (!sql) { db->last_error = _ampg_err_dup("null sql"); rs->last_error = db->last_error; return rs; }
+    if (!sql) { db->last_error = _ampg_err_dup("null sql"); return _ampg_rows_failed(db->last_error); }
     for (int attempt = 0; attempt < 2; attempt++) {
         pthread_mutex_lock(&_ampg_stmt_mu);
         _AmpgStmt* s = _ampg_stmt_find(db->conn, sql);
@@ -1413,7 +1465,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
             long seq = ++_ampg_stmt_seq;
             pthread_mutex_unlock(&_ampg_stmt_mu);
             snprintf(name, sizeof name, "_ampg_s%ld", seq);
-            if (!Amalgame_Database_PostgreSQL_Prepare(db, name, sql)) { rs->last_error = db->last_error; return rs; }
+            if (!Amalgame_Database_PostgreSQL_Prepare(db, name, sql)) return _ampg_rows_failed(db->last_error);
             s = (_AmpgStmt*) GC_MALLOC(sizeof(_AmpgStmt));
             s->conn = db->conn;
             s->sql  = _ampg_err_dup(sql);
@@ -1429,7 +1481,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
         int ncols = s->ncols;
         pthread_mutex_unlock(&_ampg_stmt_mu);
         PGresult* r = _ampg_run_prepared(db->conn, s->name, params);
-        if (!r) { db->last_error = _ampg_err_from_conn(db->conn); rs->last_error = db->last_error; return rs; }
+        if (!r) { db->last_error = _ampg_err_from_conn(db->conn); return _ampg_rows_failed(db->last_error); }
         if (attempt == 0 && PQresultStatus(r) == PGRES_FATAL_ERROR && _ampg_is_missing_stmt(r)) {
             /* The server forgot it: drop the entry and prepare again. */
             PQclear(r);
@@ -1441,7 +1493,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
             continue;
         }
         char** before = names;
-        _ampg_rows_from_names(db, rs, r, &names, &ncols);
+        AmalgamePgRows* rs = _ampg_rows_from_names(db, NULL, r, &names, &ncols);
         if (names != before) {   /* first result, or the columns changed */
             pthread_mutex_lock(&_ampg_stmt_mu);
             s->names = names;
@@ -1450,8 +1502,7 @@ static inline AmalgamePgRows* Amalgame_Database_PostgreSQL_QueryCached(AmalgameP
         }
         return rs;
     }
-    rs->last_error = db->last_error;
-    return rs;
+    return _ampg_rows_failed(db->last_error);
 }
 
 /* QueryCached on a pooled connection: Acquire, QueryCached, Release. */
