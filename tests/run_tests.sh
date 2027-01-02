@@ -222,6 +222,8 @@ run_test "cells and names in shared blocks" "[PASS] cells and names in shared bl
 run_test "large result per-cell copies"   "[PASS] large result, one allocation per cell"
 run_test "query cached reuses names"      "[PASS] query cached reuses column names"
 run_test "cell outlives its rows"         "[PASS] cell outlives its rows"
+run_test "query cached one-block results" "[PASS] query cached: rows, NULLs, empty, mid-size and failed results"
+run_test "query cached cell outlives rows" "[PASS] query cached cell outlives its rows"
 
 echo ""
 echo "────────────────────────────────────────────"

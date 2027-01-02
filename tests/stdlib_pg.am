@@ -514,8 +514,40 @@ public class Program {
         } else {
             Console.WriteLine("[FAIL] cell outlives its rows: " + kept)
         }
+        // v0.6.2: QueryCached / QueryPrepared build the PgRows, its cell
+        // pointers and (up to 4 KiB) its text in one block.
+        let cm = PostgreSQL.QueryCached(snd, "SELECT 'a' AS x, NULL::text AS y, '' AS z UNION ALL SELECT 'bc', 'd', NULL", empty)
+        let cz = PostgreSQL.QueryCached(snd, "SELECT 1 AS one WHERE $1::int < 0", pp)
+        let cmid = PostgreSQL.QueryCached(snd, "SELECT repeat('y', 2000) AS m, g FROM generate_series(1, 3) g", empty)
+        let cbad = PostgreSQL.QueryCached(snd, "SELECT * FROM no_such_table_v062", empty)
+        @c { for (int k = 0; k < 200000; k++) (void) GC_MALLOC(64); GC_gcollect(); }
+        if (PostgreSQL.RowCount(cm) == 2 && PostgreSQL.ColumnCount(cm) == 3 && PostgreSQL.GetString(cm, 0, 0) == "a"
+            && PostgreSQL.IsNull(cm, 0, 1) && !PostgreSQL.IsNull(cm, 0, 2) && PostgreSQL.GetString(cm, 0, 2) == ""
+            && PostgreSQL.GetString(cm, 1, 0) == "bc" && PostgreSQL.GetString(cm, 1, 1) == "d" && PostgreSQL.IsNull(cm, 1, 2)
+            && PostgreSQL.RowsError(cm) == ""
+            && PostgreSQL.RowCount(cz) == 0 && PostgreSQL.ColumnCount(cz) == 1 && PostgreSQL.ColumnName(cz, 0) == "one"
+            && PostgreSQL.RowCount(cmid) == 3 && String_Length(PostgreSQL.GetString(cmid, 2, 0)) == 2000
+            && PostgreSQL.GetInt(cmid, 2, 1) == 3
+            && PostgreSQL.RowCount(cbad) == 0 && String_Length(PostgreSQL.RowsError(cbad)) > 0) {
+            Console.WriteLine("[PASS] query cached: rows, NULLs, empty, mid-size and failed results")
+        } else {
+            Console.WriteLine("[FAIL] query cached results: " + PostgreSQL.RowsError(cm) + " / " + PostgreSQL.RowsError(cmid))
+        }
+        let keptc: string = Program.SecondCellCached(snd)
+        @c { for (int k = 0; k < 200000; k++) (void) GC_MALLOC(64); GC_gcollect(); }
+        if (keptc == "second-cached") {
+            Console.WriteLine("[PASS] query cached cell outlives its rows")
+        } else {
+            Console.WriteLine("[FAIL] query cached cell outlives its rows: " + keptc)
+        }
         PostgreSQL.Close(lis)
         PostgreSQL.Close(snd)
+    }
+
+    // The same through QueryCached (the cell points into the rows' block).
+    public static string SecondCellCached(AmalgamePostgreSQL db) {
+        let rows = PostgreSQL.QueryCached(db, "SELECT 'first-cached' AS a, 'second-cached' AS b", new List<string>())
+        return PostgreSQL.GetString(rows, 0, 1)
     }
 
     // The second cell of a fresh result; the rows are dropped on return.
